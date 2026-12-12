@@ -2,7 +2,10 @@
 already-migrated section file, keeping every other value exactly as it is in that file (content fixes
 included). It runs convert.py's own structuring step over the yaml code blocks of each subsection part,
 so on an unedited form-commit file it reproduces the converter's output byte for byte.
-Usage: restructure_yaml_text.py IN.yaml OUT.yaml REPORT.json"""
+Chapter 4 (family D, 1.15.1): a flat configuration written as YAML with comments, kept as a yaml code block
+by the 1.15.0 converter, becomes the fields block convert.py now makes of it (commented_config_block).
+Usage: restructure_yaml_text.py [--family-d] IN.yaml OUT.yaml REPORT.json
+(--family-d: chapter 4 layout; only the configuration step runs, since its subsection_ parts are not chapters 5-6 bodies)"""
 import sys, json, yaml
 from collections import OrderedDict
 import convert
@@ -28,7 +31,8 @@ def load_styled(text):
     finally:
         loader.dispose()
 
-def restructure(doc):
+def restructure(doc, family_d=False):
+    if family_d: return restructure_configs(doc)
     for p in doc.get('prose_content') or []:
         if not str(p.get('id', '')).startswith('subsection_') or not p.get('blocks'):
             continue
@@ -52,15 +56,34 @@ def restructure(doc):
             else:
                 rebuilt[k] = v
         p.clear(); p.update(rebuilt)
+    return restructure_configs(doc)
+
+def restructure_configs(doc):
+    """Family D: each yaml code block that is a flat configuration with comments, wherever it sits, becomes
+    the converter's fields block, its subject the heading of the part that holds it."""
+    def walk(n, heading):
+        if isinstance(n, dict):
+            h = n.get('heading', heading)
+            for i, b in enumerate(n.get('blocks') or []):
+                if isinstance(b, dict) and b.get('type') == 'code' and b.get('lang') == 'yaml':
+                    fb = convert.commented_config_block(str(b['text']), h)
+                    if fb is not None:
+                        convert.R.add('classified', path=str(n.get('id')), kind='yaml-config-with-comments->fields', text=str(b['text'])[:200])
+                        n['blocks'][i] = fb
+            for v in n.values(): walk(v, h)
+        elif isinstance(n, list):
+            for v in n: walk(v, heading)
+    walk(doc, None)
     return doc
 
 if __name__ == '__main__':
-    src, dst, rep = sys.argv[1:4]
+    family_d = '--family-d' in sys.argv
+    src, dst, rep = [a for a in sys.argv[1:] if a != '--family-d'][:3]
     text = open(src).read()
     header, _, body = text.partition('\n---\n') if text.startswith('#') else ('', '', text[4:] if text.startswith('---\n') else text)
     doc = load_styled(body)
     assert emit(doc) == body, 'file does not round-trip through emit unchanged; refusing to rewrite it'
-    out = emit(restructure(doc))
+    out = emit(restructure(doc, family_d))
     assert yaml.safe_load(out) is not None
     open(dst, 'w').write((header + '\n---\n' if header else '---\n') + out)
     json.dump(convert.R.items, open(rep, 'w'), indent=1, default=str)

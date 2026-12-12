@@ -49,10 +49,25 @@ def _ymap(text):
     except yaml.YAMLError: return None
     if not (isinstance(m, dict) and m and not ({'logsource', 'detection'} <= set(m))): return None
     vals = ' '.join(' '.join(str(x).split()) for x in _flat_values(m))
-    for l in text.split('\n'):          # a YAML comment the values do not carry: it stays code, as written
-        c = re.search(r'(?:^|\s)(#.*)$', l)
-        if c and ' '.join(c.group(1).split()) not in vals: return None
+    for l in text.split('\n'):          # a YAML comment the values do not carry: it stays code, as written,
+        c = re.search(r'(?:^|\s)(#.*)$', l)   # unless the text is a flat configuration (below)
+        if c and ' '.join(c.group(1).split()) not in vals: return _config_with_comments(text)
     return m
+
+def _config_with_comments(text):
+    """Profile map, restated (chapter 4, 4.06): lines "name: value  # comment" with snake_case names, at least
+    one comment, no nesting -> fields whose label is the name as written and whose value is the value as
+    written, a dash, and the comment. Returns {name: shown value}, or None (the text stays code)."""
+    out = {}
+    for l in text.split('\n'):
+        if not l.strip(): continue
+        k, sep, rest = l.partition(':')
+        if not sep or not re.fullmatch(r'[a-z_][a-z0-9_]*', k) or not rest[:1] in (' ', '\t') or k in out: return None
+        val, hs, com = rest.strip().partition(' #')
+        val = val.strip()
+        if not val or val.startswith('#'): return None
+        out[k] = f"{val} \u2014 {com.strip().lstrip('#').strip()}" if hs and com.strip().lstrip('#').strip() else val
+    return out if out and any('\u2014' in v for v in out.values()) else None
 
 def _folds_lines(text):
     """Chapter 4 (family D): the text is lines of "Label: value", not YAML, when a value under a label (not a
