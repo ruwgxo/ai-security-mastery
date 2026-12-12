@@ -88,6 +88,7 @@ def _wrap_width(lines, path):
     return ws[0]
 
 FENCE = re.compile(r'^\s*```[\w-]*\s*$')
+UNIT_START = re.compile(r'^\s*([A-Z][\w ().,/\u00d7=-]{0,40}:\s|[a-z_]{2,20}:\s|["\u201c]|===|\.\.\.)')
 ARROW_LEAD = re.compile(r'^\s*(→|->)\s*')
 
 def _para_to_blocks(para, path):
@@ -114,6 +115,19 @@ def _para_to_blocks(para, path):
         if len(lines) >= 2 and len(short) >= max(1, 2 * (len(lines) - 1) / 3):
             R.add('classified', path=path, kind='line-structured->code(text)', text=para[:400])
             return [{'type': 'code', 'lang': 'text', 'text': Literal(para.rstrip() + '\n')}]
+        if EMBED_PY[0]:
+            # chapter 4: lines that end short, end in ':', or come before a "Label:" line or a quotation are
+            # line breaks the author made (expected results, few-shot formats, a quoted prompt); each such
+            # line ends a paragraph, and only wrapped lines are folded together
+            units, cur = [], []
+            for i, l in enumerate(lines):
+                cur.append(l)
+                nxt = lines[i + 1] if i + 1 < len(lines) else None
+                same = nxt is not None and l.split()[:1] == nxt.split()[:1]       # parallel lines: "Let K = ..." / "Let T = ..."
+                if nxt is None or len(l.rstrip()) < 0.6 * width or l.rstrip().endswith(':') or UNIT_START.match(nxt) or same:
+                    units.append(cur); cur = []
+            R.add('classified', path=path, kind='short-lines-kept-as-line-paragraphs', text=para[:400])
+            return [{'type': 'prose', 'text': Folded(join_lines(u, path))} for u in units]
         R.add('classified', path=path, kind='short-lines-folded-into-prose (v3 candidate: math or list block)', text=para[:400])
         return [{'type': 'prose', 'text': Folded(join_lines(lines, path))}]
     if 'item' in ks and ks <= {'text', 'item', 'cont'}:
@@ -144,10 +158,20 @@ def _code_lang(ls):
         cont = l.rstrip().endswith('\\')
     if ok: return 'bash'
     top = [l for l in body if not l.startswith((' ', '\t'))]
+    if EMBED_PY[0] and top and all(re.fullmatch(r'[A-Z][^:]*:\s*', l) for l in top) and len(body) > len(top) \
+            and all(re.match(r'\s+[a-z_][a-z0-9_]*: \S', l) for l in body if l.startswith((' ', '\t'))):
+        # chapter 4: labels written as text ("Per-user limits:") over snake_case key: value lines are YAML too
+        try: v = yaml.safe_load('\n'.join(ls))
+        except Exception: v = None
+        if isinstance(v, dict) and all(isinstance(x, dict) for x in v.values()) and not _lines_not_yaml('\n'.join(ls)): return 'yaml'
     if top and all(YAML_LINE.match(l) for l in top) and ':' in body[0]:
         try: v = yaml.safe_load('\n'.join(ls))
         except Exception: return None
-        if isinstance(v, dict) and len(body) >= 2: return 'yaml'
+        if isinstance(v, dict) and len(body) >= 2:
+            if EMBED_PY[0] and _lines_not_yaml('\n'.join(ls)):
+                R.add('classified', path='?', kind='label-lines-kept-as-text', text='\n'.join(ls)[:300])
+                return None
+            return 'yaml'
     return None
 
 def _embedded_code(lines, kinds, path):
@@ -165,6 +189,27 @@ def _embedded_code(lines, kinds, path):
     return out + [{'type': 'code', 'lang': lang, 'text': Literal('\n'.join(code) + '\n')}]
 
 YAML_KEY = re.compile(r'^[a-z_][a-z0-9_]*:(\s|$)')
+
+def _lines_not_yaml(text):
+    """Chapter 4: "Label: value" lines - a label written as text, not a snake_case key - that parse as YAML
+    only because a value runs on over lines that are separate items, not wrapped prose ("vLLM: Native Flash
+    Attention 2 support" over "xformers backend as fallback": the next line's first word would have fitted
+    on the line before), or is a quotation over several lines. As YAML they would fold into one run-on
+    value and lose the quotation marks; they stay text, as written."""
+    try: root = yaml.compose(text)
+    except yaml.YAMLError: return False
+    src = text.split('\n')
+    def bad(n, key=None):
+        if isinstance(n, yaml.MappingNode): return any(bad(v, k.value if isinstance(k, yaml.ScalarNode) else None) for k, v in n.value)
+        if isinstance(n, yaml.SequenceNode): return any(bad(v, key) for v in n.value)
+        if key is None or re.fullmatch(r'[a-z_][a-z0-9_]*', str(key)): return False
+        if not isinstance(n, yaml.ScalarNode) or n.end_mark.line == n.start_mark.line: return False
+        if n.style in ('"', "'"): return True
+        if n.style is not None: return False
+        ls = [l.strip() for l in src[n.start_mark.line:n.end_mark.line + 1] if l.strip()]
+        width = max(len(l) for l in ls)
+        return any(len(a) + 1 + len(b.split()[0]) <= width for a, b in zip(ls, ls[1:]))
+    return bad(root)
 
 def _yaml_runs(t, path):
     """Chapter 5: a YAML mapping written out inside prose (often a whole subsection) spans several
@@ -185,7 +230,7 @@ def _yaml_runs(t, path):
             j = i + 1
             while True:
                 chunk = t[spans[i][0]:spans[j - 1][1]]
-                try: ok = isinstance(yaml.safe_load(chunk), dict)
+                try: ok = isinstance(yaml.safe_load(chunk), dict) and not (EMBED_PY[0] and _lines_not_yaml(chunk))
                 except Exception: ok = False
                 if ok and (j - i > 1 or re.match(r'[a-z_][a-z0-9_]*:[ \t]*\n[ \t]', chunk)): best = j     # one paragraph: a bare key opening a mapping
                 if j >= len(spans): break
@@ -200,12 +245,51 @@ def _yaml_runs(t, path):
         else:
             yield p; i += 1
 
+EMBED_PY = [False]      # chapter 4 (family D): Python written inside prose becomes a python block
+
+def _py_runs(items, path):
+    """Chapter 4: Python quoted inside prose - indented after a lead-in ending in ':' (same paragraph or
+    the one before), often over several paragraphs because a class or function has blank lines - is one
+    python code block when the whole run of indented paragraphs, dedented by its smallest indentation,
+    parses as Python with a statement code is made of. A lead-in that is itself the first line of the
+    code ("class PreTrainingDataset(Dataset):") is kept with it. Lines are kept as written. Other
+    paragraphs pass through."""
+    items = list(items); i = 0
+    while i < len(items):
+        p = items[i]
+        if not EMBED_PY[0] or not isinstance(p, str): yield p; i += 1; continue
+        lines = p.split('\n')
+        first = next((n for n, l in enumerate(lines) if l[:1] in (' ', '\t') and l.strip()), None)
+        ok = (first is not None and all(l[:1] in (' ', '\t') or not l.strip() for l in lines[first:])
+              and (first == 0 or (lines[first - 1].rstrip().endswith(':') and all(l[:1] not in (' ', '\t') for l in lines[:first]))))
+        got = None
+        if ok:
+            j = i + 1
+            while j < len(items) and isinstance(items[j], str) and _all_indented(items[j]): j += 1
+            rest = items[i + 1:j]
+            whole = _dedent('\n\n'.join([p] + rest).split('\n'))
+            if first and _py_source(whole): got = (j, 0, whole, 'python')
+            else:
+                ded = _dedent('\n\n'.join(['\n'.join(lines[first:])] + rest).split('\n'))
+                if _py_source(ded): got = (j, first, ded, 'python')
+                elif _py_source(re.sub('[\u00d7\u00b7]', '*', ded)):
+                    # 4.09: pseudo-code, Python apart from the multiplication sign - one text block, so the
+                    # nesting of its loops (indentation across paragraphs) is kept
+                    got = (j, first, ded, 'text')
+        if got:
+            j, first, ded, lang = got
+            R.add('classified', path=path, kind=f'embedded-python->code({lang})' + (' with prose lead-in' if first else ''), text=ded[:300])
+            if first: yield {'type': 'prose', 'text': Folded(join_lines(lines[:first], path))}
+            yield {'type': 'code', 'lang': lang, 'text': Literal(ded.rstrip('\n') + '\n')}
+            i = j
+        else: yield p; i += 1
+
 def text_to_blocks(t, path):
     """Split a v1 prose value into standard blocks, paragraph by paragraph. Prose is the default;
     line-structured paragraphs stay literal; consecutive literal paragraphs merge into one block."""
     t = fix_text_apos(t, path)
     blocks = []
-    for para in _yaml_runs(t.strip('\n'), path):
+    for para in _py_runs(_yaml_runs(t.strip('\n'), path), path):
         if isinstance(para, dict): blocks.append(para); continue
         if not para.strip(): continue
         ind = min(len(l) - len(l.lstrip()) for l in para.split('\n') if l.strip())
@@ -213,6 +297,7 @@ def text_to_blocks(t, path):
             if (b['type'] == 'code' and blocks and blocks[-1]['type'] == 'code' and blocks[-1]['lang'] == 'text'
                     and b['lang'] == 'text'):
                 blocks[-1]['text'] = Literal(str(blocks[-1]['text']) + '\n' + str(b['text']))
+                if '_paras' in blocks[-1]: blocks[-1]['_paras'].append((ind, str(b['text'])))
             elif (b['type'] == 'code' and b['lang'] == 'yaml' and ind and blocks and blocks[-1].get('_yaml_indent') == ind):
                 # chapter 5: sibling entries of one indented mapping, separated by blank lines -> one block
                 R.add('classified', path=path, kind='indented-yaml-siblings-merged', text=str(b['text'])[:200])
@@ -220,8 +305,18 @@ def text_to_blocks(t, path):
             else:
                 if b['type'] == 'code' and b['lang'] == 'yaml' and ind and _all_indented(para):
                     b['_yaml_indent'] = ind
+                if EMBED_PY[0] and b['type'] == 'code' and b['lang'] == 'text': b['_paras'] = [(ind, str(b['text']))]
                 blocks.append(b)
-    for b in blocks: b.pop('_yaml_indent', None)
+    for b in blocks:
+        b.pop('_yaml_indent', None)
+        paras = b.pop('_paras', None)
+        if paras and len({i for i, _ in paras}) > 1:
+            # chapter 4: merged paragraphs keep their indentation relative to each other ("  Mitigation: ..."
+            # under "Vector 2 - ...:"), so the nesting reads as written
+            base = min(i for i, _ in paras)
+            R.add('classified', path=path, kind='text-paragraphs-relative-indentation-kept', text=str(b['text'])[:200])
+            b['text'] = Literal('\n'.join('\n'.join((' ' * (i - base) + l) if l.strip() else l for l in t.split('\n'))
+                                          for i, t in paras))
     return blocks
 
 # ── YAML written as text -> structure (chapters 5-6 subsections) ─────────────
@@ -325,11 +420,27 @@ def _y_value(key, v, path, level):
             else:
                 blocks.append({'type': 'prose', 'text': str(x)})
         if blocks: p['blocks'] = blocks
+    elif EMBED_PY[0] and isinstance(v, str) and (_py_source(v) or _json_source(v)):
+        # chapter 4 (4.07): "code_sketch: |" written inside a text value - the sketch is code, verbatim
+        p['blocks'] = [_d_code(v, path, 'python' if _py_source(v) else 'json')]
     else:
         b, parts = structured_text(v, path, p['heading'], level)
         if b: p['blocks'] = b
         if parts: p['parts'] = parts
     return 'part', p
+
+def _yaml_comments_lost(text, m):
+    """True when a YAML comment in text (a '#' outside the values) is not carried by the parsed mapping m."""
+    flat = []
+    def w(v):
+        if isinstance(v, dict): [w(x) for x in v.values()]
+        elif isinstance(v, list): [w(x) for x in v]
+        elif v is not None: flat.append(' '.join(str(v).split()))
+    w(m); flat = ' '.join(flat)
+    for l in text.split('\n'):
+        c = re.search(r'(?:^|\s)(#.*)$', l)
+        if c and ' '.join(c.group(1).split()) not in flat: return True
+    return False
 
 def structured_text(t, path, heading, level=2):
     """text_to_blocks for a chapters 5-6 subsection body: YAML written as text (a run at the margin,
@@ -340,6 +451,11 @@ def structured_text(t, path, heading, level=2):
         if b['type'] == 'code' and b['lang'] == 'yaml':
             try: m = yaml.load(str(b['text']), Loader=yaml.BaseLoader)     # scalars stay as written
             except yaml.YAMLError: m = None
+            if isinstance(m, dict) and m and _yaml_comments_lost(str(b['text']), m):
+                # chapter 4 (4.06): a configuration written as YAML, with comments - structure would drop the
+                # comments and relabel the parameter names, so it stays a yaml code block, as written
+                R.add('classified', path=path, kind='yaml-with-comments-kept-as-code(yaml)', text=str(b['text'])[:300])
+                m = None
             if isinstance(m, dict) and m and not _is_sigma(m):
                 R.add('classified', path=path, kind='yaml-text->structure', text=str(b['text'])[:200])
                 _y_mapping_into(cont, m, path, level)
@@ -812,6 +928,196 @@ def family_c(d, out, legacy, handled):
     if overview: out['overview'] = out.get('overview', []) + overview
     if prose: out['prose_content'] = prose
 
+# ── family D (chapter 4: section_overview / content.subsection_N / implementation / exercises /
+#    key_concepts_summary / connections / further_reading; 4.17 phases and 4.18 summary mappings) ──
+import ast
+
+_PY_STMT = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom, ast.Assign,
+            ast.AugAssign, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.If, ast.Try,
+            ast.Return, ast.Raise, ast.Delete, ast.Assert)
+
+def _py_source(t):
+    """A whole value that is Python source: more than one line, parses, and holds at least one statement
+    that is not a bare constant (a comment over a quoted string is text, not code)."""
+    if not isinstance(t, str) or '\n' not in t.strip(): return False
+    try: tree = ast.parse(t)
+    except (SyntaxError, ValueError): return False
+    # A statement code is made of: a definition, an import, an assignment, control flow, or a call. A bare
+    # annotation ("r: 16  # Rank") is how YAML written as text parses, and a list item ('- "How do I pick
+    # a lock?"') parses as a negated string: neither is code.
+    return any(isinstance(n, _PY_STMT) or (isinstance(n, ast.AnnAssign) and n.value is not None)
+               or (isinstance(n, ast.Expr) and isinstance(n.value, (ast.Call, ast.Await))) for n in tree.body)
+
+def _json_source(t):
+    """A whole value that is a JSON object or array written over several lines (a log schema)."""
+    if not isinstance(t, str) or '\n' not in t.strip() or t.lstrip()[:1] not in '{[': return False
+    try: return isinstance(json.loads(t), (dict, list))
+    except ValueError: return False
+
+def _d_code(val, path, lang):
+    R.add('classified', path=path, kind=f'whole-value-source->code({lang})', text=val[:200])
+    return code_block(val, path, lang)
+
+def d_node(key, val, path, legacy, level):
+    """One value inside chapter 4's content, implementation or a top-level mapping beside them ->
+    ('block', block) or ('part', part). Strings are parts headed by their key (security_* a security
+    callout, key_point a note); a whole value that is Python or JSON source is that part's code block;
+    any other string is prose structured as in chapters 5-6 (YAML written as text becomes headings,
+    prose, lists and fields; indented Python after a lead-in is a python block). A mapping of scalars
+    is one fields block; a list of strings a list; a list of records a table (one key order, scalars,
+    no value of more than one paragraph) or one fields block per record; other mappings are parts
+    whose children keep v1's reading order."""
+    if isinstance(val, str):
+        plain = _fieldable(val)          # every paragraph plain prose: a callout can hold it as written
+        if key.startswith('security_') and plain: return 'block', callout('security', label(key), val, path)
+        if key == 'key_point' and plain: return 'block', callout('note', 'Key Point', val, path)
+        if key.startswith('security_') or key == 'key_point':
+            R.add('classified', path=path, kind='structured-security-note->part (a callout holds prose only)', text=val[:200])
+        p = _y_part(key, path)
+        if _json_source(val): p['blocks'] = [_d_code(val, path, 'json')]
+        elif _py_source(val): p['blocks'] = [_d_code(val, path, 'python')]
+        elif re.search(r'(^|_)template$', key) and '\n' in val.strip():
+            # 4.17: a prompt template is the literal text the model receives - verbatim, lines as written
+            R.add('classified', path=path, kind='prompt-template->code(text)', text=val[:200])
+            p['blocks'] = [{'type': 'code', 'lang': 'text', 'text': Literal(val.rstrip('\n') + '\n')}]
+        else:
+            b, parts = structured_text(val, path, p['heading'], level)
+            if b: p['blocks'] = b
+            if parts: p['parts'] = parts
+        return 'part', p
+    if isinstance(val, list):
+        if val and all(isinstance(r, dict) for r in val):
+            return 'part', records_part(key, val, path, legacy)
+        p = _y_part(key, path)
+        if all(isinstance(x, str) for x in val):
+            p['blocks'] = [{'type': 'list', 'style': 'bullet', 'items': str_list(val, path)}]
+        else:
+            for i, x in enumerate(val):
+                _y_add(p, d_node(f'{key}_{i + 1}', x, f'{path}[{i}]', legacy, level + 1))
+        return 'part', p
+    if isinstance(val, dict):
+        if _simple_dict(val) and not any(_py_source(x) or _json_source(x) for x in val.values()):
+            return 'block', fields_block(label(key), val, path, key=key)
+        p = _y_part(key, path)
+        if isinstance(val.get('title'), str) and '\n' not in val['title'].strip():
+            p['heading'] = short(val['title'], f'{path}.title')
+        d_children(p, val, path, legacy, level)
+        return 'part', p
+    p = _y_part(key, path); p['blocks'] = [{'type': 'prose', 'text': str(val)}]
+    return 'part', p
+
+D_META = ('pages', 'estimated_loc')
+
+def d_children(p, val, path, legacy, level):
+    """Children of a mapping into part p in v1 order. A title is the part's heading; pages and
+    estimated_loc (counts) go to legacy."""
+    if level >= 6: R.add('defects', path=path, issue='nesting deeper than heading level 6')
+    for k, v in val.items():
+        if k == 'title' and isinstance(v, str) and p.get('heading') == short(v, f'{path}.title'): continue
+        if k in D_META and isinstance(v, (int, float)) and not isinstance(v, bool):
+            legacy[f'{path}.{k}'] = v; continue
+        _y_add(p, d_node(k, v, f'{path}.{k}', legacy, level + 1))
+
+def d_top_part(key, val, path, legacy):
+    """A top-level mapping (content.subsection_N, implementation, a 4.17 phase, a 4.18 summary
+    mapping): one part, headed by its title when it has one, else by its key."""
+    kind, x = d_node(key, val, path, legacy, 2)
+    if kind == 'part': return x
+    return OrderedDict([('heading', label(key)), ('id', key), ('blocks', [x])])
+
+def slot_exercise_map(ex, path):
+    """Chapter 4 exercises (exercise_N: title, difficulty, estimated_time, objective, steps,
+    success_criteria, deliverable, note ...) -> the exercises slot: heading from title, the v1 key as
+    id, every other key kept in v1 order (as chapter 7's exercises)."""
+    out = []
+    for k, x in ex.items():
+        it = OrderedDict([('heading', short(x['title'], f'{path}.{k}.title')), ('id', str(k))])
+        for kk, v in x.items():
+            if kk == 'title': continue
+            it['exercise_type' if kk == 'type' else kk] = _ex_value(v, f'{path}.{k}.{kk}')
+        out.append(it)
+    return out
+
+def prose_lines_value(t, path):
+    """A single prose slot (connections, a callout) whose v1 text has list items or indented lines:
+    wrapped prose lines join as before, but each list item (with its continuation lines) and each
+    indented or diagram line starts a paragraph of its own, so the lines stay lines. Marker text
+    ("1.", "-") is kept as written."""
+    t = fix_text_apos(str(t), path)
+    out = []
+    for p in [p for p in re.split(r'\n[ \t]*\n', t.strip('\n')) if p.strip()]:
+        lines = p.split('\n'); kinds = _para_kinds(lines); cur = []; ck = None
+        def flush():
+            if cur: out.append(join_lines(cur, path))
+        for l, k in zip(lines, kinds):
+            if k == 'cont' or (k == 'text' and ck == 'text'): cur.append(l); continue
+            flush(); cur = [l]; ck = k
+        flush()
+    if any(k in ('item', 'pre', 'indent', 'cont') for p in re.split(r'\n[ \t]*\n', t) for k in _para_kinds(p.split('\n'))):
+        R.add('classified', path=path, kind='structured-text-kept-as-line-paragraphs', text=t[:300])
+    s = '\n'.join(out)
+    return Folded(s) if len(s) > 90 or '\n' in s else s
+
+def _con_value(v, path):
+    if isinstance(v, str): return prose_lines_value(v, path)
+    if isinstance(v, list):
+        return [short(x, f'{path}[{i}]') if isinstance(x, str) else
+                OrderedDict((kk, short(vv, f'{path}[{i}].{kk}') if isinstance(vv, str) else vv) for kk, vv in x.items())
+                if isinstance(x, dict) else x for i, x in enumerate(v)]
+    if isinstance(v, dict): return OrderedDict((k, _con_value(x, f'{path}.{k}')) for k, x in v.items())
+    return v
+
+def d_artifacts(dl, legacy):
+    """4.17: deliverables grouped by kind (model_artifacts, code_artifacts, evaluation_reports), each a
+    mapping of named records with a path and no code -> artifacts, one fields block per record, subject
+    the path, id the record key; the group each record belongs to goes to legacy."""
+    out, groups_ = [], OrderedDict()
+    for g, recs in dl.items():
+        groups_[g] = list(recs)
+        for k, r in recs.items():
+            out.append(fields_block(r['path'], r, f'deliverables.{g}.{k}', skip=('path',), key=k))
+    legacy['deliverables.groups'] = groups_
+    return out
+
+def is_family_d(d):
+    c = d.get('content')
+    sub = isinstance(c, dict) and c and all(str(k).startswith('subsection_') or k == 'implementation' for k in c)
+    no_slot = not any(k in d for k in ('prose_content', 'section_content', 'content', 'topics', 'code_examples'))
+    return 'code_examples' not in d and (sub or 'key_concepts_summary' in d or 'further_reading' in d or no_slot)
+
+def family_d(d, out, legacy, handled):
+    EMBED_PY[0] = True
+    so = d.get('section_overview') or {}
+    pre = so.get('prerequisites')
+    if isinstance(pre, list):          # chapter 4: the section's prerequisites -> the prerequisites slot (as 7's document_info list)
+        out['prerequisites'] = str_list(pre, 'section_overview.prerequisites')
+    prose, overview = [], []
+    for top, v in d.items():
+        if top in ('document_info', 'section_overview', 'connections'): continue
+        if top == 'content':
+            for k, x in v.items(): prose.append(d_top_part(k, x, f'content.{k}', legacy))
+        elif top == 'exercises': out['exercises'] = slot_exercise_map(v, top)
+        elif top == 'further_reading':
+            out.setdefault('connections', OrderedDict())['further_reading'] = _con_value(v, top)
+        elif top == 'deliverables' and isinstance(v, dict) and v and all(
+                isinstance(g, dict) and g and all(isinstance(r, dict) and 'path' in r and 'code' not in r for r in g.values()) for g in v.values()):
+            out['artifacts'] = d_artifacts(v, legacy)
+        elif top == 'purpose' and isinstance(v, str): overview.append(d_top_part(top, v, top, legacy))     # 4.18
+        elif top in ('implementation', 'key_concepts_summary') or isinstance(v, (dict, list)) or (isinstance(v, str) and len(v.split()) > 12):
+            prose.append(d_top_part(top, v, top, legacy))
+        else: continue
+        handled.add(top)
+    if 'connections' in d:
+        handled.add('connections')
+        con = out.setdefault('connections', OrderedDict())
+        for k, v in d['connections'].items():
+            con[k] = OrderedDict([('type', 'callout'), ('variant', 'security'), ('title', label(k)),
+                                  ('text', prose_lines_value(v, f'connections.{k}'))]) if k.startswith('security_') and isinstance(v, str) \
+                     else _con_value(v, f'connections.{k}')
+        if 'further_reading' in con: con.move_to_end('further_reading')
+    if overview: out['overview'] = out.get('overview', []) + overview
+    if prose: out['prose_content'] = prose
+
 # ── top level ────────────────────────────────────────────────────────────────
 SECTION_INFO_KEYS = ['chapter', 'section', 'section_code', 'part', 'created', 'estimated_pages',
                      'estimated_reading_time', 'license', 'github', 'book']
@@ -833,7 +1139,7 @@ def convert(src_path):
         if k not in di: continue
         v = di[k]
         if k in ('chapter', 'section'):
-            n = int(str(v).split('.')[-1])
+            n = int(re.split(r'[._]', str(v))[-1])          # chapter 4 writes '04_01'; int() would read 0401
             if str(v) != str(n): legacy[f'document_info.{k}'] = v
             v = n
         si['repository' if k == 'github' else k] = v
@@ -850,12 +1156,15 @@ def convert(src_path):
     so = d.get('section_overview') or {}
     if 'title' in so: legacy['section_overview.title'] = so['title']
     if so.get('one_line_summary'): out['lead'] = prose_value(so['one_line_summary'], 'section_overview.one_line_summary')
+    fam_d = is_family_d(d)
+    if fam_d and isinstance(so.get('prerequisites'), list): so = OrderedDict((k, v) for k, v in so.items() if k != 'prerequisites')
     if so: ov = slot_overview(so, 'section_overview'); ov and out.__setitem__('overview', ov + out.get('overview', []))
     if 'learning_objectives' in d: out['learning_objectives'] = slot_objectives(d['learning_objectives'], 'learning_objectives')
     if 'prerequisites' in d:
         p = d['prerequisites']; out['prerequisites'] = str_list(p, 'prerequisites') if isinstance(p, list) else {'groups': groups(p, 'prerequisites')}
     handled = {'document_info', 'section_overview', 'learning_objectives', 'prerequisites'}
     if isinstance(d.get('content'), dict) and 'code_examples' in d: family_c(d, out, legacy, handled)   # chapter 7
+    if fam_d: family_d(d, out, legacy, handled)                                                     # chapter 4
     summary_extra = OrderedDict()
     if 'prose_content' in d: out['prose_content'] = slot_parts(d['prose_content'], 'prose_content'); handled.add('prose_content')
     if 'section_content' in d:                      # chapters 1-2 (free-form) and 5-6 (subsection_N)
@@ -884,7 +1193,7 @@ def convert(src_path):
     if 'reference_materials' in d: out['reference_materials'] = slot_tables(d['reference_materials'], 'reference_materials', legacy); handled.add('reference_materials')
     if 'implementations' in d:
         out['deliverables'] = slot_deliverables(d['implementations'], 'implementations'); handled.add('implementations')
-    if 'deliverables' in d:
+    if 'deliverables' in d and 'deliverables' not in handled:
         dl = d['deliverables']; handled.add('deliverables')
         if isinstance(dl, dict) and 'items' in dl:   # chapters 5-6: produced outputs, not code
             # chapter 6: an item's own id (D01 ...) is the block id, not a fields entry
@@ -931,7 +1240,7 @@ def convert(src_path):
         for k, v in summary_extra.items():
             if k in ss: R.add('defects', path=k, issue='key_takeaways present twice')
             ss[k] = v
-    if 'connections' in d:
+    if 'connections' in d and 'connections' not in handled:
         handled.add('connections')
         con = out.setdefault('connections', OrderedDict())
         for k, v in d['connections'].items():

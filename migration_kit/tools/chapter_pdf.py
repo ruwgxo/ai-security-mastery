@@ -140,7 +140,8 @@ def table(doc, b):
     if not data: return
     n = max(len(r) for r in data)
     data = [r + [''] * (n - len(r)) for r in data]
-    t = Table(data, colWidths=[WIDTH / n] * n, repeatRows=1 if cols else 0)
+    # the header row is drawn once: repeating it on a page break would print its values twice
+    t = Table(data, colWidths=[WIDTH / n] * n, repeatRows=0)
     t.setStyle(TableStyle([('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#c7c7cc')),
                            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
                            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#f2f2f7') if cols else colors.white)]))
@@ -155,7 +156,10 @@ def bullets(doc, items, ordered, depth):
         if isinstance(it, (dict, list)):
             sub = Doc(); walk(sub, it, depth + 1)
             doc.added += sub.added; doc.values += sub.values
-            flow.append(ListItem(sub.story or [Spacer(1, 1)], value=None)); continue
+            flow.append(ListItem(sub.story or [Spacer(1, 1)], value=None))
+            if ordered:   # the flowable numbers a nested item too (4.07's "Anomaly detection" sub-list)
+                n += 1; doc.added.append(f'{n}.')
+            continue
         n += 1
         txt = scalar(it); doc.values.append(txt)
         # an empty item (17.01/17.06's blank first column header) still gets its bullet: an empty
