@@ -869,87 +869,73 @@ prose_content:
               - type: code
                 lang: python
                 text: |
+                  import random
+                  import torch
+                  import torch.nn.functional as F
+
                   def speculative_decode(
                       target_model, draft_model, prompt_tokens,
-                      max_new_tokens=100, K=4, temperature=1.0
+                      max_new_tokens=100, K=4, temperature=1.0, eot_token=None, stats=None
                   ):
                       """
                       Speculative decoding with rejection sampling.
-                      Returns token sequence identical in distribution to target_model.generate().
+                      Returns token sequence identical in distribution to sampling from target_model alone.
+                      prompt_tokens: (1, n) tensor; both models return .logits of shape (1, seq, vocab).
+                      For clarity this version re-runs both models on the whole sequence; production
+                      implementations keep a KV cache per model and roll the draft cache back on rejection.
                       """
-                      # Initialize KV caches for both models
-                      target_cache = KVCache(target_model.config)
-                      draft_cache = KVCache(draft_model.config)
+                      def next_token_probs(model, seq):
+                          with torch.no_grad():
+                              logits = model(seq).logits[0]            # (seq_len, vocab)
+                          return F.softmax(logits / temperature, dim=-1)
 
-                      # Prefill both models on prompt
                       tokens = prompt_tokens.clone()
-                      with torch.no_grad():
-                          _ = target_model.forward_cached(tokens, target_cache)
-                          _ = draft_model.forward_cached(tokens, draft_cache)
-
                       generated = []
 
                       while len(generated) < max_new_tokens:
-                          # === DRAFT PHASE: generate K tokens with draft model ===
-                          draft_tokens = []
-                          draft_probs = []
-                          draft_tokens_start = len(tokens) + len(generated)
-
+                          # === DRAFT PHASE: generate K tokens with draft model, keeping its distributions ===
+                          draft_seq = tokens
+                          draft_tokens, draft_dists = [], []
                           for k in range(K):
-                              ctx = tokens[-1:] if k == 0 else torch.tensor([[draft_tokens[-1]]])
-                              logits = draft_model.forward_cached(ctx, draft_cache)[:, -1, :]
-                              probs = F.softmax(logits / temperature, dim=-1)
-                              next_tok = torch.multinomial(probs, 1)
+                              q = next_token_probs(draft_model, draft_seq)[-1]
+                              next_tok = torch.multinomial(q, 1)
                               draft_tokens.append(next_tok.item())
-                              draft_probs.append(probs[0, next_tok.item()].item())
+                              draft_dists.append(q)
+                              draft_seq = torch.cat([draft_seq, next_tok.view(1, 1)], dim=1)
 
-                          # === VERIFICATION PHASE: target model scores all K+1 positions ===
-                          # Build full sequence including draft tokens
-                          draft_seq = torch.tensor([draft_tokens])
-                          # Run target on draft tokens (uses cached prefix for efficiency)
-                          target_logits_all = []
-                          verify_cache = target_cache.clone()  # snapshot current cache
-                          for k in range(K):
-                              ctx = torch.tensor([[draft_tokens[k]]])
-                              logits = target_model.forward_cached(ctx, verify_cache)[:, -1, :]
-                              target_logits_all.append(logits)
+                          # === VERIFICATION PHASE: one target pass scores all K draft positions ===
+                          # p_all[k] is the target's distribution for draft position k; p_all[K] follows the last draft
+                          p_all = next_token_probs(target_model, draft_seq)[tokens.size(1) - 1:]
 
                           # === ACCEPT/REJECT PHASE ===
                           accepted = []
                           for k in range(K):
-                              target_probs = F.softmax(target_logits_all[k] / temperature, dim=-1)
-                              p_xi = target_probs[0, draft_tokens[k]].item()
-                              q_xi = draft_probs[k]
-
-                              u = random.random()
-                              if u < p_xi / q_xi:
-                                  # Accept draft token
-                                  accepted.append(draft_tokens[k])
-                                  # Advance target cache with this accepted token
-                                  target_cache.advance_with(draft_tokens[k])
+                              p, q, x = p_all[k], draft_dists[k], draft_tokens[k]
+                              if random.random() < (p[x] / q[x]).item():
+                                  # Accept draft token (always when the target likes it at least as much)
+                                  accepted.append(x)
                               else:
-                                  # Reject — sample from corrected distribution
-                                  residual = torch.clamp(target_probs - torch.tensor(q_xi), min=0)
-                                  if residual.sum() > 0:
-                                      residual = residual / residual.sum()
-                                      corrected = torch.multinomial(residual, 1).item()
-                                  else:
-                                      corrected = torch.multinomial(target_probs, 1).item()
-                                  accepted.append(corrected)
-                                  # Reset draft cache to match accepted sequence
-                                  draft_cache = rebuild_draft_cache(draft_model, tokens, accepted)
+                                  # Reject — sample from the corrected distribution max(0, p - q), renormalised
+                                  residual = torch.clamp(p - q, min=0)
+                                  if residual.sum() <= 0:
+                                      residual = p
+                                  accepted.append(torch.multinomial(residual / residual.sum(), 1).item())
                                   break
                           else:
                               # All K accepted — sample K+1 from target
-                              bonus_probs = F.softmax(target_logits_all[-1] / temperature, dim=-1)
-                              bonus = torch.multinomial(bonus_probs, 1).item()
-                              accepted.append(bonus)
+                              accepted.append(torch.multinomial(p_all[K], 1).item())
+
+                          if stats is not None:   # the last token is never a draft token
+                              stats["proposed"] = stats.get("proposed", 0) + K
+                              stats["accepted"] = stats.get("accepted", 0) + len(accepted) - 1
 
                           generated.extend(accepted)
-                          if any(t == EOT_TOKEN for t in accepted):
+                          tokens = torch.cat([tokens, torch.tensor([accepted])], dim=1)
+                          if eot_token is not None and eot_token in accepted:
+                              generated = generated[:generated.index(eot_token) + 1]
                               break
 
-                      return generated
+                      return generated[:max_new_tokens]
       - heading: 'Acceptance Rate Analyzer'
         id: acceptance_rate_analyzer
         parts:
@@ -966,25 +952,22 @@ prose_content:
               - type: list
                 style: bullet
                 items:
-                  - 'Common English text (expected: α ≈ 0.80)'
-                  - 'Technical content — code (expected: α ≈ 0.75)'
-                  - 'Safety-relevant prompts (expected: α ≈ 0.50 — draft less aligned)'
-                  - 'Adversarial prompts (expected: α ≈ 0.30 — out-of-distribution)'
+                  - 'Common English text (untested guess: α ≈ 0.80)'
+                  - 'Technical content — code (untested guess: α ≈ 0.75)'
+                  - 'Safety-relevant prompts (untested guess: α ≈ 0.50 — draft less aligned)'
+                  - 'Adversarial prompts (untested guess: α ≈ 0.30 — out-of-distribution)'
           - heading: 'Code Sketch'
             id: code_sketch
             blocks:
               - type: code
                 lang: python
                 text: |
-                  def measure_acceptance_rate(target, draft, prompts, K=4, n_trials=100):
-                      total_accepted = 0
-                      total_proposed = 0
+                  def measure_acceptance_rate(target, draft, prompts, K=4, max_new_tokens=64):
+                      """α = accepted draft tokens / proposed draft tokens, over all prompts"""
+                      stats = {}
                       for prompt in prompts:
-                          for _ in range(n_trials // len(prompts)):
-                              accepted_count, proposed_count = run_one_step(target, draft, prompt, K)
-                              total_accepted += accepted_count
-                              total_proposed += proposed_count
-                      return total_accepted / total_proposed
+                          speculative_decode(target, draft, prompt, max_new_tokens, K, stats=stats)
+                      return stats["accepted"] / stats["proposed"]
           - heading: Deliverable
             id: deliverable
             blocks:
@@ -1025,7 +1008,7 @@ prose_content:
             blocks:
               - type: prose
                 text: >
-                  Direct GPT-2 XL: ~25 tokens/sec
+                  Unmeasured estimates: direct GPT-2 XL, ~25 tokens/sec
               - type: prose
                 text: >
                   Speculative K=4 (α≈0.75): ~60 tokens/sec (2.4× speedup)

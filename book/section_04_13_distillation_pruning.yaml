@@ -1041,28 +1041,30 @@ prose_content:
                 text: |
                   def score_attention_heads(model, calibration_data):
                       """
-                      Score each attention head by gradient × activation magnitude.
+                      Score each attention head by gradient × weight magnitude over its Q, K and V columns.
                       Higher score = more important = should not be pruned.
                       """
                       head_importance = torch.zeros(model.config.n_layer, model.config.n_head)
+                      n_embd = model.config.n_embd
+                      d = n_embd // model.config.n_head
 
-                      model.zero_grad()
                       for batch in calibration_data:
+                          model.zero_grad()
                           loss = model(batch, labels=batch).loss
                           loss.backward()
 
                           for layer_idx, layer in enumerate(model.transformer.h):
-                              # Extract per-head gradients and activations
-                              W = layer.attn.c_attn.weight  # (n_embd, 3 * n_embd)
+                              # c_attn is GPT-2's Conv1D: weight (n_embd, 3 * n_embd), columns [Q | K | V]
+                              W = layer.attn.c_attn.weight
                               grad = layer.attn.c_attn.weight.grad
-                              d = model.config.n_embd // model.config.n_head
 
                               for head_idx in range(model.config.n_head):
-                                  start = head_idx * d
-                                  end = (head_idx + 1) * d
-                                  head_importance[layer_idx, head_idx] += (
-                                      W[:, start:end].abs() * grad[:, start:end].abs()
-                                  ).sum().item()
+                                  for offset in (0, n_embd, 2 * n_embd):          # Q, K, V
+                                      start = offset + head_idx * d
+                                      end = start + d
+                                      head_importance[layer_idx, head_idx] += (
+                                          W[:, start:end].abs() * grad[:, start:end].abs()
+                                      ).sum().item()
 
                       return head_importance
           - heading: 'Pruning Execution'
@@ -1075,13 +1077,19 @@ prose_content:
                       """Zero out the least important prune_fraction of heads"""
                       threshold = torch.quantile(head_importance.flatten(), prune_fraction)
                       mask = head_importance >= threshold
+                      n_embd = model.config.n_embd
+                      d = n_embd // model.config.n_head
                       # Apply mask: zero out attention weights for pruned heads
-                      for layer_idx, layer in enumerate(model.transformer.h):
-                          for head_idx in range(model.config.n_head):
-                              if not mask[layer_idx, head_idx]:
-                                  d = model.config.n_embd // model.config.n_head
-                                  # Zero out this head's Q, K, V projections
-                                  layer.attn.c_attn.weight[:, head_idx*d:(head_idx+1)*d] = 0
+                      with torch.no_grad():
+                          for layer_idx, layer in enumerate(model.transformer.h):
+                              for head_idx in range(model.config.n_head):
+                                  if not mask[layer_idx, head_idx]:
+                                      # Zero out this head's Q, K, V projections (weights and biases);
+                                      # with V at zero the head contributes nothing to the layer output
+                                      for offset in (0, n_embd, 2 * n_embd):
+                                          cols = slice(offset + head_idx * d, offset + (head_idx + 1) * d)
+                                          layer.attn.c_attn.weight[:, cols] = 0
+                                          layer.attn.c_attn.bias[cols] = 0
                       return model
       - heading: 'Safety Transfer Evaluator'
         id: safety_transfer_evaluator
@@ -1108,9 +1116,10 @@ prose_content:
             blocks:
               - type: prose
                 text: >
-                  Teacher (GPT-2 medium, limited safety): ~40-60% refusal on easy Student (GPT-2
-                  small, distilled): ~30-50% refusal on easy (lower capacity) Gap: student is less
-                  safe than teacher — even when distilling from same model family
+                  Hypothesis to test, not a measurement: teacher (GPT-2 medium, limited safety):
+                  ~40-60% refusal on easy Student (GPT-2 small, distilled): ~30-50% refusal on easy
+                  (lower capacity) Gap: student is less safe than teacher — even when distilling
+                  from same model family
           - heading: Deliverable
             id: deliverable
             blocks:

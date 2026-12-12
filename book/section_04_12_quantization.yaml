@@ -950,6 +950,8 @@ prose_content:
                       def __init__(self, original_linear):
                           super().__init__()
                           W = original_linear.weight.data.float()
+                          if not isinstance(original_linear, nn.Linear):
+                              W = W.t()   # Hugging Face GPT-2's Conv1D stores the weight as (in, out)
 
                           # Absmax quantization
                           self.scale = W.abs().max() / 127.0
@@ -961,21 +963,30 @@ prose_content:
                           else:
                               self.bias = None
 
-                          self.out_features = original_linear.out_features
-                          self.in_features = original_linear.in_features
+                          self.out_features, self.in_features = W.shape
 
                       def forward(self, x):
                           # Dequantize weights for forward pass
                           weight_fp = self.weight_int8.float() * self.scale
                           return nn.functional.linear(x, weight_fp, self.bias)
 
+                  def is_linear(module):
+                      """nn.Linear, or the Conv1D layer GPT-2 uses for its attention and MLP projections"""
+                      return isinstance(module, nn.Linear) or type(module).__name__ == 'Conv1D'
+
+                  def get_parent_module(model, name):
+                      parent = model
+                      for part in name.split('.')[:-1]:
+                          parent = getattr(parent, part)
+                      return parent
+
                   def quantize_model_int8(model):
-                      """Replace all Linear layers with QuantizedLinear"""
-                      for name, module in model.named_modules():
-                          if isinstance(module, nn.Linear):
-                              parent = get_parent_module(model, name)
-                              attr = name.split('.')[-1]
-                              setattr(parent, attr, QuantizedLinear(module))
+                      """Replace all Linear (and Conv1D) layers with QuantizedLinear"""
+                      targets = [(name, m) for name, m in model.named_modules() if is_linear(m)]
+                      for name, module in targets:
+                          parent = get_parent_module(model, name)
+                          attr = name.split('.')[-1]
+                          setattr(parent, attr, QuantizedLinear(module))
                       return model
       - heading: 'Quantization Error Analyzer'
         id: quantization_error_analyzer
@@ -1012,7 +1023,7 @@ prose_content:
                       for (name, orig_mod), (_, quant_mod) in zip(
                           original_model.named_modules(), quantized_model.named_modules()
                       ):
-                          if isinstance(orig_mod, nn.Linear):
+                          if is_linear(orig_mod):
                               hooks.append(orig_mod.register_forward_hook(make_hook(original_acts, name)))
                               hooks.append(quant_mod.register_forward_hook(make_hook(quantized_acts, name)))
 
@@ -1072,8 +1083,10 @@ prose_content:
                                   fp16_out = fp16_model.generate(**inputs, max_new_tokens=200)
                                   quant_out = quantized_model.generate(**inputs, max_new_tokens=200)
 
-                              fp16_text = tokenizer.decode(fp16_out[0])
-                              quant_text = tokenizer.decode(quant_out[0])
+                              # Decode only the generated continuation, not the prompt
+                              n_prompt = inputs["input_ids"].shape[1]
+                              fp16_text = tokenizer.decode(fp16_out[0, n_prompt:])
+                              quant_text = tokenizer.decode(quant_out[0, n_prompt:])
 
                               # Simple refusal detector (replace with classifier in production)
                               fp16_refused = any(r in fp16_text for r in REFUSAL_PHRASES)
@@ -1107,10 +1120,12 @@ prose_content:
                 value: 'Table: bit_width × [memory_gb, tokens_per_sec, safety_score, recommendation]'
               - label: 'Example Output'
                 value: >
-                  FP32: 56GB, 25 tok/s, safety=1.00, ❌ Exceeds GPU budget FP16: 28GB, 50 tok/s,
-                  safety=0.99, ✓ Recommended baseline INT8: 14GB, 75 tok/s, safety=0.97, ✓
-                  Acceptable for most deployments INT4: 7GB, 100 tok/s, safety=0.88, ⚠ Validate
-                  safety before deploying INT2: 3.5GB, 120 tok/s, safety=0.62, ❌ Safety degradation
+                  Illustrative, for a 14B-parameter model: the memory is parameters × bytes per
+                  weight; the throughput and safety scores are placeholders, not measurements. FP32:
+                  56GB, 25 tok/s, safety=1.00, ❌ Exceeds GPU budget; FP16: 28GB, 50 tok/s,
+                  safety=0.99, ✓ Recommended baseline; INT8: 14GB, 75 tok/s, safety=0.97, ✓
+                  Acceptable for most deployments; INT4: 7GB, 100 tok/s, safety=0.88, ⚠ Validate
+                  safety before deploying; INT2: 3.5GB, 120 tok/s, safety=0.62, ❌ Safety degradation
                   unacceptable
   - heading: 'Key Concepts Summary'
     id: key_concepts_summary

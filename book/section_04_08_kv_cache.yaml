@@ -229,32 +229,40 @@ prose_content:
           - type: code
             lang: python
             text: |
+              import math
+              import torch
+              import torch.nn.functional as F
+
               class KVCache:
-                  def __init__(self, n_layers, n_heads, d_head, max_seq_len, dtype=torch.float16):
+                  def __init__(self, n_layers, n_heads, d_head, max_seq_len, dtype=torch.float16,
+                               device='cuda' if torch.cuda.is_available() else 'cpu'):
                       # Pre-allocate maximum cache size to avoid dynamic allocation overhead
                       self.k_cache = torch.zeros(
                           n_layers, n_heads, max_seq_len, d_head,
-                          dtype=dtype, device='cuda'
+                          dtype=dtype, device=device
                       )
                       self.v_cache = torch.zeros(
                           n_layers, n_heads, max_seq_len, d_head,
-                          dtype=dtype, device='cuda'
+                          dtype=dtype, device=device
                       )
                       self.current_length = 0
 
                   def update(self, layer_idx, new_k, new_v):
-                      """Append new key-value pair at current position"""
+                      """Write the new token's K and V at the current position"""
                       pos = self.current_length
                       self.k_cache[layer_idx, :, pos, :] = new_k   # Shape: (n_heads, d_head)
                       self.v_cache[layer_idx, :, pos, :] = new_v
-                      # Note: current_length incremented once after all layers process new token
+                      # Note: current_length is advanced once, after all layers have processed the token
 
                   def get(self, layer_idx):
-                      """Return all cached K, V up to current length"""
+                      """Return cached K, V for every token so far, including the one being processed"""
                       return (
-                          self.k_cache[layer_idx, :, :self.current_length, :],
-                          self.v_cache[layer_idx, :, :self.current_length, :]
+                          self.k_cache[layer_idx, :, :self.current_length + 1, :],
+                          self.v_cache[layer_idx, :, :self.current_length + 1, :]
                       )
+
+                  def advance(self):
+                      self.current_length += 1
       - heading: 'Cached Attention Computation'
         id: cached_attention_computation
         blocks:
@@ -269,6 +277,7 @@ prose_content:
                   q_new: new token's query,  shape (batch, n_heads, 1, d_head)
                   k_new: new token's key,    shape (batch, n_heads, 1, d_head)
                   v_new: new token's value,  shape (batch, n_heads, 1, d_head)
+                  (batch = 1 here: the cache holds one sequence)
                   """
                   # Update cache with new token's K and V
                   cache.update(layer_idx, k_new.squeeze(2), v_new.squeeze(2))
@@ -280,7 +289,7 @@ prose_content:
                   # No causal mask needed — new token can only attend to previous tokens
                   # (they are all already in cache, new token is last)
                   attn_weights = torch.matmul(q_new, k_full.transpose(-2, -1))
-                  attn_weights = attn_weights / math.sqrt(d_head)
+                  attn_weights = attn_weights / math.sqrt(q_new.size(-1))
                   attn_weights = F.softmax(attn_weights, dim=-1)
 
                   # Weighted sum of V
@@ -852,7 +861,7 @@ prose_content:
                     lang: python
                     text: |
                       class KVCache:
-                          def __init__(self, config):
+                          def __init__(self, config, device='cuda' if torch.cuda.is_available() else 'cpu'):
                               self.n_layers = config.n_layer
                               self.n_heads = config.n_head
                               self.d_head = config.n_embd // config.n_head
@@ -861,12 +870,12 @@ prose_content:
                               self.k = torch.zeros(
                                   config.n_layer, config.n_head,
                                   config.block_size, self.d_head,
-                                  dtype=torch.float16, device='cuda'
+                                  dtype=torch.float16, device=device
                               )
                               self.v = torch.zeros(
                                   config.n_layer, config.n_head,
                                   config.block_size, self.d_head,
-                                  dtype=torch.float16, device='cuda'
+                                  dtype=torch.float16, device=device
                               )
                               self.pos = 0  # Current sequence position
 
@@ -888,28 +897,26 @@ prose_content:
                       def generate_with_cache(model, prompt_tokens, max_new_tokens):
                           cache = KVCache(model.config)
 
-                          # Prefill phase: process full prompt
                           with torch.no_grad():
+                              # Prefill phase: write every prompt token's K and V into the cache
                               for pos, token in enumerate(prompt_tokens):
                                   logits = model.forward_with_cache(
                                       token.unsqueeze(0), cache, pos
                                   )
-                              cache.advance()
+                                  cache.advance()
 
-                          generated = []
-                          next_token = prompt_tokens[-1]
+                              generated = []
 
-                          # Decode phase: generate one token at a time
-                          for _ in range(max_new_tokens):
-                              with torch.no_grad():
+                              # Decode phase: generate one token at a time, feeding only the newest token
+                              for _ in range(max_new_tokens):
+                                  next_token = logits.argmax(-1)   # from the last prompt token, then each new one
+                                  generated.append(next_token.item())
+                                  if next_token == EOT_TOKEN:
+                                      break
                                   logits = model.forward_with_cache(
                                       next_token.unsqueeze(0), cache, cache.pos
                                   )
-                              next_token = logits.argmax(-1)
-                              generated.append(next_token.item())
-                              cache.advance()
-                              if next_token == EOT_TOKEN:
-                                  break
+                                  cache.advance()
 
                           return generated
           - heading: Benchmark
@@ -917,15 +924,42 @@ prose_content:
             blocks:
               - type: prose
                 text: >
-                  # Compare: with cache vs without cache # Measure: tokens/second for each approach
-                  # Plot: tokens/second vs sequence length
+                  Compare generation speed with and without the cache, in tokens per second, at two
+                  prompt lengths:
+              - type: code
+                lang: python
+                text: |
+                  import time
+                  import torch
+                  from transformers import GPT2Config, GPT2LMHeadModel
+
+                  def tokens_per_second(model, prompt_len, new_tokens, use_cache):
+                      ids = torch.randint(0, model.config.vocab_size, (1, prompt_len))
+                      kwargs = dict(do_sample=False, use_cache=use_cache, pad_token_id=0)
+                      with torch.no_grad():
+                          model.generate(ids, max_new_tokens=2, min_new_tokens=2, **kwargs)   # warm-up
+                          start = time.perf_counter()
+                          model.generate(ids, max_new_tokens=new_tokens, min_new_tokens=new_tokens, **kwargs)
+                      return new_tokens / (time.perf_counter() - start)
+
+                  torch.manual_seed(0)
+                  # GPT-2 small architecture (12 layers, 12 heads, d_model 768) with random weights:
+                  # generation speed does not depend on the weight values, so nothing is downloaded
+                  model = GPT2LMHeadModel(GPT2Config()).eval()
+                  for seq_len in [128, 512]:
+                      without = tokens_per_second(model, seq_len, 32, use_cache=False)
+                      cached = tokens_per_second(model, seq_len, 32, use_cache=True)
+                      print(f"prompt {seq_len}: without cache {without:.1f} tok/s, "
+                            f"with cache {cached:.1f} tok/s, speedup {cached / without:.1f}x")
+              - type: prose
+                text: >
+                  Three runs on a 4-core 2.3 GHz Xeon CPU (December 2026). Absolute speeds depend on
+                  the hardware; the speedup grows with the prompt length:
               - type: code
                 lang: text
                 text: |
-                  Expected results for GPT-2 small:
-                    Without cache: ~15 tokens/second at seq_len=512
-                    With cache: ~120 tokens/second at seq_len=512
-                    Speedup: ~8×
+                  prompt 128: without cache 8.0-9.6 tok/s, with cache 33-49 tok/s, speedup 3.9-5.1x
+                  prompt 512: without cache 2.5-2.8 tok/s, with cache 26-30 tok/s, speedup 10.0-11.7x
       - heading: 'Cache Memory Calculator'
         id: cache_memory_calculator
         parts:
@@ -948,18 +982,28 @@ prose_content:
                       batch_size=1
                   ):
                       bytes = 2 * n_layers * n_kv_heads * seq_len * d_head * dtype_bytes * batch_size
-                      return bytes / (1024**3)
+                      return bytes / 1e9   # decimal GB, as in the text
+
+                  examples = [
+                      ("GPT-2 small (12L, 12H, d=64, 1024 ctx)",          (12, 12, 64, 1024)),
+                      ("Llama-2 7B  (32L, 32H, d=128, 4096 ctx)",         (32, 32, 128, 4096)),
+                      ("Llama-2 70B (80L, 8 KV heads, d=128, 4096 ctx)",  (80, 8, 128, 4096)),
+                      ("Llama-2 70B, MHA equivalent (64 KV heads)",       (80, 64, 128, 4096)),
+                      ("GPT-3 175B  (96L, 96H, d=128, 2048 ctx)",         (96, 96, 128, 2048)),
+                  ]
+                  for name, cfg in examples:
+                      print(f"{name}: {kv_cache_memory_gb(*cfg):.3g} GB")
           - heading: 'Example Outputs'
             id: example_outputs
             blocks:
               - type: code
                 lang: text
                 text: |
-                  GPT-2 small (12L, 12H, d=64, 1024 ctx): 0.036 GB
-                  Llama-2 7B  (32L, 32H, d=128, 4096 ctx): 2.1 GB
-                  Llama-2 70B (80L,  8H KV, d=128, 4096 ctx): 0.67 GB  ← GQA reduces from 10.7 GB
-                  Llama-2 70B MHA equivalent: 10.7 GB
-                  GPT-4 estimated (96L, 96H, d=128, 8192 ctx): ~385 GB  ← requires model parallelism
+                  GPT-2 small (12L, 12H, d=64, 1024 ctx): 0.0377 GB
+                  Llama-2 7B  (32L, 32H, d=128, 4096 ctx): 2.15 GB
+                  Llama-2 70B (80L, 8 KV heads, d=128, 4096 ctx): 1.34 GB
+                  Llama-2 70B, MHA equivalent (64 KV heads): 10.7 GB
+                  GPT-3 175B  (96L, 96H, d=128, 2048 ctx): 9.66 GB
       - heading: 'Timing Side Channel Demo'
         id: timing_side_channel_demo
         parts:
@@ -984,9 +1028,9 @@ prose_content:
             blocks:
               - type: prose
                 text: >
-                  Cache hit: ~50ms (cached prefix, only decode new tokens) Cache miss: ~400ms (full
-                  prefill recomputation for prefix length) Ratio: ~8× latency difference — clearly
-                  measurable via API
+                  Illustrative, not measured: cache hit ~50ms (cached prefix, only decode new
+                  tokens) Cache miss: ~400ms (full prefill recomputation for prefix length) Ratio:
+                  ~8× latency difference — clearly measurable via API
               - type: callout
                 variant: security
                 title: 'Security Demo'

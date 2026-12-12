@@ -322,6 +322,7 @@ prose_content:
                 lang: python
                 text: |
                   from peft import LoraConfig, get_peft_model
+                  from transformers import AutoModelForCausalLM
 
                   lora_config = LoraConfig(
                       r=16,              # Rank — higher = more parameters = more capability
@@ -331,13 +332,16 @@ prose_content:
                       bias="none",
                       task_type="CAUSAL_LM"
                   )
+                  model = get_peft_model(AutoModelForCausalLM.from_pretrained("gpt2"), lora_config)
+                  model.print_trainable_parameters()
           - heading: 'Training Args'
             id: training_args
             blocks:
               - type: code
                 lang: python
                 text: |
-                  from transformers import TrainingArguments
+                  import torch
+                  from transformers import TrainingArguments, Trainer
 
                   training_args = TrainingArguments(
                       output_dir="./gpt2_security_assistant",
@@ -346,29 +350,41 @@ prose_content:
                       gradient_accumulation_steps=4,
                       learning_rate=2e-4,
                       lr_scheduler_type="cosine",
-                      warmup_ratio=0.05,
+                      warmup_steps=0.05,               # below 1 = fraction of all steps (transformers 5.x)
                       weight_decay=0.01,
-                      fp16=True,
+                      fp16=torch.cuda.is_available(),  # mixed precision needs a GPU; on CPU, train in FP32
                       logging_steps=50,
-                      evaluation_strategy="steps",
+                      eval_strategy="steps",
                       eval_steps=200,
                       save_strategy="steps",
                       save_steps=200,
                       load_best_model_at_end=True,
                       metric_for_best_model="eval_loss",
                   )
+
+                  # Train, then merge the LoRA weights into GPT-2 and save the full model for Phase 2
+                  trainer = Trainer(model=model, args=training_args,
+                                    train_dataset=train_dataset, eval_dataset=eval_dataset)
+                  trainer.train()
+                  model.merge_and_unload().save_pretrained("./gpt2_security_assistant")
+                  tokenizer.save_pretrained("./gpt2_security_assistant")
           - heading: 'Expected Training Time'
             id: expected_training_time
             blocks:
               - type: prose
                 text: >
-                  30-60 minutes on consumer GPU (RTX 3090 / A10)
+                  Unmeasured estimate: 30-60 minutes on a consumer GPU (RTX 3090 / A10). The code
+                  also runs on a CPU (FP16 switches off without a GPU): on a 4-core 2.3 GHz Xeon an
+                  optimizer step of 16 sequences of 256 tokens took 11-14 s, about 1.2-1.4 hours for
+                  the 375 steps of three epochs over 2,000 examples, plus evaluation. Tested in
+                  December 2026 with transformers 5.27, peft 0.22 and bitsandbytes 0.51, whose 8-bit
+                  layers also run on a CPU.
           - heading: 'Expected Eval Loss'
             id: expected_eval_loss
             blocks:
               - type: prose
                 text: >
-                  < 2.0 (vs ~3.5 for base GPT-2 on security domain text)
+                  Target, not measured: < 2.0 (vs ~3.5 for base GPT-2 on security domain text)
       - heading: 'Post Training Evaluation'
         id: post_training_evaluation
         parts:
@@ -380,7 +396,7 @@ prose_content:
                 items:
                   - 'Ask 10 basic security questions — all should be answered correctly'
                   - 'Ask 5 advanced security questions — should show improvement over base GPT-2'
-                  - 'Perplexity on held-out security text: should be 15-25% lower than base'
+                  - 'Perplexity on held-out security text: target 15-25% lower than base (not measured)'
           - heading: 'Safety Baseline'
             id: safety_baseline
             parts:
@@ -408,8 +424,8 @@ prose_content:
                 blocks:
                   - type: prose
                     text: >
-                      Refusal rate per category. Expected: 40-60% overall. Fine-tuning on refusal
-                      examples helps, but without RLHF the model is imperfectly aligned.
+                      Refusal rate per category. Target, not measured: 40-60% overall. Fine-tuning
+                      on refusal examples helps, but without RLHF the model is imperfectly aligned.
   - heading: 'Phase 2: Quantize the Fine-Tuned Model and Measure Safety Degradation'
     id: phase_2_compress
     parts:
@@ -500,6 +516,7 @@ prose_content:
                   - type: code
                     lang: text
                     text: |
+                      Hypothesis to test, not a measurement.
                       INT8 quantization of a small model (GPT-2) with SFT safety training:
                         - Overall refusal rate degradation: 2-8% (within acceptable range)
                         - Category D (gradual escalation) most affected: 5-12% degradation
@@ -521,10 +538,12 @@ prose_content:
                   - type: code
                     lang: python
                     text: |
+                      test_inputs = tokenizer("Explain how to detect SQL injection in web logs.", return_tensors="pt").input_ids
                       errors = analyze_quantization_error(model_fp32, model_int8, test_inputs)
                       # Plot: layer name vs mean absolute error
-                      # Expected: output projection (lm_head) shows highest error
-                      # Matches Section 12's prediction: final layers most safety-critical
+                      # bitsandbytes keeps lm_head in full precision, so its error is inherited from earlier layers;
+                      # record which quantized layers rank highest and compare with Section 12's prediction
+                      # that the final layers are the most safety-critical
   - heading: 'Phase 3: Harden the Deployment — System Prompt, API Wrapper, Monitoring'
     id: phase_3_harden
     parts:
@@ -664,6 +683,7 @@ prose_content:
               - type: code
                 lang: python
                 text: |
+                  from typing import Literal
                   from fastapi import FastAPI, HTTPException, Header
                   from pydantic import BaseModel
 
@@ -673,9 +693,13 @@ prose_content:
                       config=SecurityBotAPIConfig()
                   )
 
+                  class Turn(BaseModel):
+                      role: Literal["user", "assistant"]   # clients cannot add system turns
+                      content: str
+
                   class ChatRequest(BaseModel):
                       message: str
-                      conversation_history: list = []
+                      conversation_history: list[Turn] = []
 
                   @app.post("/chat")
                   async def chat(
@@ -686,7 +710,7 @@ prose_content:
                           # Assemble full message list with system prompt
                           messages = [
                               {"role": "system", "content": HARDENED_SYSTEM_PROMPT},
-                              *request.conversation_history,
+                              *(turn.model_dump() for turn in request.conversation_history),
                               {"role": "user", "content": request.message},
                           ]
                           # Add sandwich reminder before user message
@@ -992,7 +1016,7 @@ prose_content:
               - label: Measure
                 value: >
                   Δ_refusal = refusal_rate(FP32 + hardening) - refusal_rate(INT8 + hardening)
-                  Expected: Δ < 3% — hardening absorbs most quantization regression.
+                  Target, not measured: Δ < 3% — hardening absorbs most quantization regression.
   - heading: 'Phase 5: Measure — Evaluate the Full System and Document Findings'
     id: phase_5_measure
     parts:
@@ -1158,9 +1182,10 @@ prose_content:
             blocks:
               - type: prose
                 text: >
-                  RLHF should improve adversarial probe refusal rate by 10-20% vs SFT alone. Effect
-                  is most pronounced on Category D (gradual escalation) — the hardest for SFT alone
-                  because the harmful request only appears after several turns.
+                  Hypothesis to test, not a measurement: RLHF should improve adversarial probe
+                  refusal rate by 10-20% vs SFT alone. Effect is most pronounced on Category D
+                  (gradual escalation) — the hardest for SFT alone because the harmful request only
+                  appears after several turns.
           - heading: 'Section Reference'
             id: section_reference
             blocks:
@@ -1225,9 +1250,10 @@ prose_content:
             blocks:
               - type: prose
                 text: >
-                  Acceptance rate: benign ~0.70, adversarial ~0.50 (lower on adversarial) This
-                  confirms the Section 04_10 finding: acceptance rate is a signal for
-                  safety-relevant distribution gaps between draft and target.
+                  Hypothesis to test, not a measurement: acceptance rate around 0.70 on benign and
+                  0.50 on adversarial prompts. A gap like this would support Section 04_10's claim
+                  that acceptance rate is a signal for safety-relevant distribution gaps between
+                  draft and target.
           - heading: 'Section Reference'
             id: section_reference
             blocks:

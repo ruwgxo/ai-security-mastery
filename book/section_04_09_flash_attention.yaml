@@ -811,6 +811,9 @@ prose_content:
               - type: code
                 lang: python
                 text: |
+                  import torch
+                  import torch.nn.functional as F
+
                   def flash_attention_forward(Q, K, V, block_size=64, causal=True):
                       """
                       Q, K, V: (batch, n_heads, seq_len, d_head)
@@ -828,6 +831,10 @@ prose_content:
 
                           # Split Q into row blocks
                           for i in range(0, n, block_size):
+                              # Causal: a tile whose keys all come after its queries is fully masked; skip it
+                              # (computing it would give exp(-inf - (-inf)) = NaN)
+                              if causal and j > i + block_size - 1:
+                                  continue
                               Q_i = Q[:, :, i:i+block_size, :]  # (B, H, Br, d)
 
                               # Compute tile of attention scores
@@ -871,27 +878,33 @@ prose_content:
               - type: code
                 lang: python
                 text: |
-                  # Verify Flash Attention matches standard attention exactly
+                  # Verify Flash Attention matches standard (causal) attention
+                  torch.manual_seed(0)
                   Q, K, V = [torch.randn(1, 8, 512, 64) for _ in range(3)]
 
-                  # Standard attention
-                  scores = torch.matmul(Q, K.transpose(-2, -1)) / 64**0.5
-                  attn = F.softmax(scores, dim=-1)
-                  out_standard = torch.matmul(attn, V)
+                  def standard_attention(Q, K, V, causal=True):
+                      n = Q.size(-2)
+                      scores = torch.matmul(Q, K.transpose(-2, -1)) / Q.size(-1) ** 0.5
+                      if causal:
+                          mask = torch.triu(torch.ones(n, n, dtype=torch.bool, device=Q.device), diagonal=1)
+                          scores = scores.masked_fill(mask, -torch.inf)
+                      return torch.matmul(F.softmax(scores, dim=-1), V)
 
-                  # Flash Attention
-                  out_flash = flash_attention_forward(Q, K, V)
-
-                  # Should match within floating point tolerance
-                  max_diff = (out_standard - out_flash).abs().max()
-                  print(f"Max difference: {max_diff:.2e}")  # Expected: < 1e-4
+                  for causal in (True, False):
+                      out_standard = standard_attention(Q, K, V, causal)
+                      out_flash = flash_attention_forward(Q, K, V, causal=causal)
+                      # Should match within floating point tolerance
+                      max_diff = (out_standard - out_flash).abs().max()
+                      print(f"causal={causal}: max difference {max_diff:.2e}")  # Expected: < 1e-4
           - heading: 'Memory Benchmark'
             id: memory_benchmark
             blocks:
               - type: code
                 lang: python
                 text: |
-                  # Compare peak memory usage: standard vs Flash Attention
+                  # Compare peak memory usage: standard vs Flash Attention (needs a CUDA GPU;
+                  # this pure-PyTorch version shows the memory saving, not the speed of the fused kernel)
+                  assert torch.cuda.is_available(), "the memory benchmark reads CUDA peak-memory counters"
                   for seq_len in [512, 1024, 2048, 4096, 8192]:
                       Q, K, V = [torch.randn(1, 8, seq_len, 64).cuda() for _ in range(3)]
 

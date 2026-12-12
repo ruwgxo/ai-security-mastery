@@ -820,6 +820,10 @@ prose_content:
                   - type: code
                     lang: python
                     text: |
+                      import torch
+                      import torch.nn as nn
+                      import torch.nn.functional as F
+
                       class RewardModel(nn.Module):
                           def __init__(self, base_model):
                               super().__init__()
@@ -833,8 +837,13 @@ prose_content:
                                   input_ids,
                                   attention_mask=attention_mask
                               )
-                              # Use last non-padding token as response representation
-                              last_token_hidden = outputs.last_hidden_state[:, -1, :]
+                              # Use the last non-padding token as the response representation
+                              # (assumes right padding; without a mask, the last position)
+                              if attention_mask is None:
+                                  last = torch.full((input_ids.size(0),), input_ids.size(1) - 1)
+                              else:
+                                  last = attention_mask.sum(dim=1) - 1
+                              last_token_hidden = outputs.last_hidden_state[torch.arange(input_ids.size(0)), last]
                               reward = self.reward_head(last_token_hidden).squeeze(-1)
                               return reward
 
@@ -971,27 +980,30 @@ prose_content:
               - type: code
                 lang: python
                 text: |
-                  def ppo_step(policy, ref_policy, reward_model, prompts, epsilon=0.2, beta=0.05):
-                      # 1. Generate responses with current policy
-                      responses = policy.generate(prompts)
+                  def ppo_step(policy, ref_policy, reward_model, optimizer, prompts,
+                               epsilon=0.2, beta=0.05, ppo_epochs=4):
+                      # 1. Generate responses with the current policy and record their log-probs;
+                      #    these "old" log-probs stay fixed while the policy is updated below
+                      with torch.no_grad():
+                          responses = policy.generate(prompts)
+                          old_logprobs = policy.log_probs(prompts, responses)
+                          ref_logprobs = ref_policy.log_probs(prompts, responses)
 
-                      # 2. Compute rewards from reward model
-                      rewards = reward_model(prompts, responses)
+                          # 2. Reward minus the KL penalty that keeps the policy near the reference
+                          rewards = reward_model(prompts, responses)
+                          advantages = rewards - beta * (old_logprobs - ref_logprobs)
 
-                      # 3. Compute KL penalty
-                      policy_logprobs = policy.log_probs(prompts, responses)
-                      ref_logprobs = ref_policy.log_probs(prompts, responses)
-                      kl_penalty = beta * (policy_logprobs - ref_logprobs).mean()
+                      # 3. PPO clipped objective, several optimisation epochs on the same samples
+                      for _ in range(ppo_epochs):
+                          policy_logprobs = policy.log_probs(prompts, responses)
+                          ratios = torch.exp(policy_logprobs - old_logprobs)   # 1.0 on the first epoch
+                          clipped_ratios = torch.clamp(ratios, 1 - epsilon, 1 + epsilon)
+                          loss = -torch.min(ratios * advantages, clipped_ratios * advantages).mean()
 
-                      # 4. PPO clipped objective
-                      ratios = torch.exp(policy_logprobs - policy_logprobs.detach())
-                      advantages = rewards - kl_penalty
-                      clipped_ratios = torch.clamp(ratios, 1 - epsilon, 1 + epsilon)
-                      loss = -torch.min(ratios * advantages, clipped_ratios * advantages).mean()
-
-                      # 5. Update policy
-                      loss.backward()
-                      optimizer.step()
+                          # 4. Update the policy
+                          optimizer.zero_grad()
+                          loss.backward()
+                          optimizer.step()
   - heading: 'Key Concepts Summary'
     id: key_concepts_summary
     parts:
