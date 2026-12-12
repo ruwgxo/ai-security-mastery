@@ -47,7 +47,42 @@ _TOPKEY = re.compile(r'^(- |[A-Za-z_][\w.|-]*:( |$))')
 def _ymap(text):
     try: m = yaml.load(text, Loader=yaml.BaseLoader)
     except yaml.YAMLError: return None
-    return m if isinstance(m, dict) and m and not ({'logsource', 'detection'} <= set(m)) else None
+    if not (isinstance(m, dict) and m and not ({'logsource', 'detection'} <= set(m))): return None
+    vals = ' '.join(' '.join(str(x).split()) for x in _flat_values(m))
+    for l in text.split('\n'):          # a YAML comment the values do not carry: it stays code, as written
+        c = re.search(r'(?:^|\s)(#.*)$', l)
+        if c and ' '.join(c.group(1).split()) not in vals: return None
+    return m
+
+def _folds_lines(text):
+    """Chapter 4 (family D): the text is lines of "Label: value", not YAML, when a value under a label (not a
+    snake_case key) continues on a line whose first word would have fitted on the line before (separate
+    items, not wrapped prose) or is a quotation over more than one line. Those lines stay text, labels
+    and quotation marks included."""
+    try: node = yaml.compose(text)
+    except yaml.YAMLError: return False
+    rows = text.split('\n')
+    stack = [(node, None)]
+    while stack:
+        n, lab = stack.pop()
+        if isinstance(n, yaml.MappingNode):
+            stack += [(v, getattr(k, 'value', None)) for k, v in n.value]; continue
+        if isinstance(n, yaml.SequenceNode): stack += [(v, lab) for v in n.value]; continue
+        if n.start_mark.line == n.end_mark.line: continue
+        if lab is None or re.fullmatch(r'[a-z_][a-z0-9_]*', str(lab)): continue     # a YAML key, not a label
+        if n.style in ('"', "'"): return True
+        if n.style: continue
+        seg = [r.strip() for r in rows[n.start_mark.line:n.end_mark.line + 1]]
+        seg = [r for r in seg if r]
+        w = max(map(len, seg))
+        for a, b in zip(seg, seg[1:]):
+            if len(a) + 1 + len(b.split()[0]) <= w: return True
+    return False
+
+def _flat_values(v):
+    if isinstance(v, dict): return [y for x in v.values() for y in _flat_values(x)]
+    if isinstance(v, list): return [y for x in v for y in _flat_values(x)]
+    return [] if v is None else [v]
 
 def _yvalues(v):
     out = []
@@ -79,21 +114,102 @@ def _ytext(t):
             for j in range(i + 1, len(paras) + 1):
                 if j > i + 1 and not (paras[j - 1][:1] in (' ', '\t') or _KEY.match(paras[j - 1])): break
                 m = _ymap('\n\n'.join(paras[i:j]))
+                if m is not None and FAMILY_D[0] and _folds_lines('\n\n'.join(paras[i:j])): m = None
                 if m is not None and (j > i + 1 or re.match(r'[a-z_][a-z0-9_]*:[ \t]*\n[ \t]', p)): got = (j, m)
             if got: out += _yvalues(got[1]); i = got[0]; continue
         lines = p.split('\n')
         first = next((n for n, l in enumerate(lines) if l[:1] in (' ', '\t')), None)
-        if first is not None and all(l[:1] in (' ', '\t') or not l.strip() for l in lines[first:]) \
+        lead_items = first and any(re.match(r'^( {0,4})([-*•]|\d+[.)]|[a-z][.)])\s+', l) for l in lines[:first])
+        if first is not None and not lead_items and all(l[:1] in (' ', '\t') or not l.strip() for l in lines[first:]) \
                 and (first == 0 or lines[first - 1].rstrip().endswith(':')):
             body = [l for l in lines[first:] if l.strip()]
             ind = min(len(l) - len(l.lstrip()) for l in body)
             ded = '\n'.join(l[ind:] for l in lines[first:])
             top = [l for l in ded.split('\n') if l.strip() and l[:1] not in (' ', '\t')]
             m = _ymap(ded) if len(body) >= 2 and top and all(_TOPKEY.match(l) for l in top) else None
+            if m is None and FAMILY_D[0] and len(body) > len(top) and top and all(re.fullmatch(r'[A-Z][^:]*:\s*', l) for l in top) \
+                    and all(re.match(r'\s+[a-z_][a-z0-9_]*: \S', l) for l in ded.split('\n') if l[:1] in (' ', '\t')):
+                mm = _ymap(ded)      # chapter 4: labels written as text over snake_case key: value lines
+                m = mm if mm and all(isinstance(x, dict) for x in mm.values()) else None
+            if m is not None and FAMILY_D[0] and _folds_lines(ded): m = None
             if m is not None:
                 out += words(norm_v1('\n'.join(lines[:first]))) + _yvalues(m); i += 1; continue
         out += words(norm_v1(p)); i += 1
     return out
+
+FAMILY_D = [False]
+
+# Profile map, restated for the chapter 4 layout (family D): section_overview is the overview, except a
+# prerequisites list, which is the prerequisites slot; every content.subsection_N, the implementation
+# mapping (top level or inside content), key_concepts_summary, a 4.17 phase and any other top-level
+# mapping beside them is a part of prose_content in v1 order; a top-level purpose string is an overview
+# part; exercises are the exercises slot; connections are connections, with further_reading appended to
+# them; 4.17's deliverables (records with a path and no code, grouped by kind) are artifacts. Inside those
+# parts, numeric pages and estimated_loc are legacy; a list of records sharing one key order, holding
+# only scalars and no value of more than one paragraph, is a table whose column headings are the keys'
+# labels; a whole value that is Python (a statement other than a bare constant) or a JSON object is code,
+# verbatim; any other string is prose in which YAML written as text reduces to its values.
+def is_family_d(d):
+    c = d.get('content')
+    sub = isinstance(c, dict) and c and all(str(k).startswith('subsection_') or k == 'implementation' for k in c)
+    none = not any(k in d for k in ('prose_content', 'section_content', 'content', 'topics', 'code_examples'))
+    return 'code_examples' not in d and (sub or 'key_concepts_summary' in d or 'further_reading' in d or none)
+
+def _src(t):
+    import ast
+    if not isinstance(t, str) or '\n' not in t.strip(): return False
+    if t.lstrip()[:1] in '{[':
+        try:
+            if isinstance(json.loads(t), (dict, list)): return True
+        except ValueError: pass
+    try: tree = ast.parse(t)
+    except (SyntaxError, ValueError): return False
+    code = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom, ast.Assign, ast.AugAssign,
+            ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.If, ast.Try, ast.Return, ast.Raise,
+            ast.Delete, ast.Assert)
+    for n in tree.body:        # definitions, imports, assignments, control flow, calls; not "r: 16" nor '- "text"'
+        if isinstance(n, code) or (isinstance(n, ast.AnnAssign) and n.value is not None): return True
+        if isinstance(n, ast.Expr) and isinstance(n.value, (ast.Call, ast.Await)): return True
+    return False
+
+def _d_restate(n, legacy_out, path=''):
+    if isinstance(n, dict):
+        out = {}
+        for k, v in n.items():
+            if k in ('pages', 'estimated_loc') and isinstance(v, (int, float)) and not isinstance(v, bool):
+                legacy_out.append(f'{path}.{k}'); continue
+            out[k if k != 'code' else 'code in a part'] = _d_restate(v, legacy_out, f'{path}.{k}')   # a code block the reader sees, not a deliverable
+        return out
+    if isinstance(n, list):
+        uniform = (n and all(isinstance(r, dict) for r in n) and len({tuple(r) for r in n}) == 1
+                   and all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for r in n for x in r.values())
+                   and not any(isinstance(x, str) and re.search(r'\n[ \t]*\n', x.strip('\n')) for r in n for x in r.values()))
+        if uniform: return {'columns': [label(c) for c in n[0]], 'rows': [list(r.values()) for r in n]}
+        return n                 # list items and record values are prose as written (not restructured)
+    if isinstance(n, str) and not _src(n): return Words(_ytext(n.replace("''", "'")))
+    return n
+
+def d_slots(d):
+    """(slot, sub) -> leaves for a family D section, per the map above."""
+    slots, leg = {}, []
+    add = lambda s, v: slots.setdefault((s, 0), []).extend(leaves(v))
+    so = d.get('section_overview') or {}
+    for k, v in so.items():
+        if k == 'prerequisites' and isinstance(v, list): add('prerequisites', v)
+        else: slots.setdefault(('overview', 1), []).extend(leaves({k: v}))
+    for top, v in d.items():
+        if top in ('document_info', 'section_overview', 'connections', 'further_reading'): continue
+        if top == 'content':
+            for k, x in v.items(): add('prose_content', x)          # restated in main
+        elif top == 'exercises': add('exercises', v)
+        elif top == 'deliverables' and isinstance(v, dict) and all(isinstance(g, dict) and all(isinstance(r, dict) and 'path' in r and 'code' not in r for r in g.values()) for g in v.values()):
+            add('artifacts', v)
+        elif top == 'purpose' and isinstance(v, (str, Words)): slots.setdefault(('overview', 1), []).extend(leaves(v))
+        elif isinstance(v, (dict, list)) or isinstance(v, Words) or (isinstance(v, str) and len(v.split()) > 12): add('prose_content', v)
+        else: slots.setdefault(('UNMAPPED:' + top, 0), []).extend(leaves(v))
+    for top in ('connections', 'further_reading'):
+        if top in d: add('connections', d[top])
+    return slots
 
 def structure_subsections(d):
     """v1 with each subsection body (chapters 5-6 layout) reduced to its profile word stream."""
@@ -170,6 +286,7 @@ def v2_stream(d):
                 w(v, k, path)
         elif isinstance(n, str):
             if k == 'text' and '\n' in n: n = norm_v1(n).replace("'", "'")          # literal text keeps line-start markers
+            elif FAMILY_D[0] and '\n' in n and path.startswith('.connections'): n = norm_v1(n)   # chapter 4: lines kept as paragraphs
             out.extend(words(n))
         elif n is not None and not isinstance(n, bool): out.append(str(n))
     w(d); return out
@@ -320,6 +437,7 @@ def takeaways_as_list(d):
     return dict(d, key_takeaways=list(kt.values()))
 
 def v1_slots(d):
+    if FAMILY_D[0]: return d_slots(d)
     slots = {}
     fam_c = isinstance(d.get('content'), dict) and 'code_examples' in d
     di = d.get('document_info') or {}
@@ -370,6 +488,10 @@ def main(a, b):
         elif isinstance(n, list): [strs(x) for x in n]
         elif isinstance(n, str) and '\n' in n: V1_STRINGS.append(n.replace("''", "'"))
     strs(v1)
+    FAMILY_D[0] = is_family_d(v1)
+    if FAMILY_D[0]:     # the text stream compares the same restated values the slots do
+        _leg = []
+        v1 = {k: (_d_restate(v, _leg, k) if k not in ('document_info', 'section_overview', 'exercises', 'connections', 'further_reading', 'deliverables') else v) for k, v in v1.items()}
     v1, kt_strings = split_key_terms(v1)
     v1 = records_as_tables(v1)
     v1 = structure_subsections(v1)
@@ -455,11 +577,14 @@ def main(a, b):
         return [str(x.get('language')).lower() for x in items if isinstance(x, dict) and 'code' in x and x.get('language')]
     l1 = langs(v1.get('implementations')) + langs(v1.get('deliverables')) + langs(v1.get('code_examples'))
     res['deliverable_langs'] = 'match' if all(a == b.get('lang') for a, b in zip(l1, [x for x in v2.get('deliverables') or []])) else 'MISMATCH'
+    fm = re.search(r'section_(\d+)_(\d+)', b.split('/')[-1])     # the numbers section_info carries are the file's
+    si = v2.get('section_info') or {}
+    res['section_numbers_match_filename'] = not fm or (si.get('chapter') == int(fm.group(1)) and si.get('section') == int(fm.group(2)))
     res['title_identical'] = v2.get('title') == v1['document_info']['title'].replace("''", "'")
     res['updated_equals_created'] = str(v2.get('updated')) == str(v1['document_info']['created'])
     v1tags = list(v1['document_info'].get('tags') or []) + list((v1.get('metadata') or {}).get('tags') or [])
     res['tags_preserved'] = list(dict.fromkeys(v1tags)) == (v2.get('tags') or [])
-    res['PASS'] = (res['parses_single_document'] and res['layout_keys_in_profile_order'] and not res['prose_literals_outside_code']
+    res['PASS'] = (res['parses_single_document'] and res['section_numbers_match_filename'] and res['layout_keys_in_profile_order'] and not res['prose_literals_outside_code']
                    and not res['block_shape_errors'] and not acct and not res['unmapped_v1_keys'] and res['code_count_match'] and res['title_identical']
                    and res['updated_equals_created'] and res['tags_preserved'] and res['v1_ids_kept'] == 'all'
                    and res['deliverable_langs'] == 'match' and res['list_item_ids'] == 'match'
