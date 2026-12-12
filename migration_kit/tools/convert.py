@@ -442,6 +442,26 @@ def _yaml_comments_lost(text, m):
         if c and ' '.join(c.group(1).split()) not in flat: return True
     return False
 
+def _commented_config(text):
+    """Chapter 4 (4.06): a flat configuration written as YAML with comments ("r: 16  # Rank") ->
+    [(key, value as written, comment)], or None. The keys are parameter names, so they stay as written."""
+    rows = []
+    for l in text.strip('\n').split('\n'):
+        if not l.strip(): continue
+        m = re.fullmatch(r'([a-z_][a-z0-9_]*):[ \t]+([^#\s](?:.*?[^\s])?)(?:[ \t]+#[ \t]*(.*?))?[ \t]*', l)
+        if not m: return None
+        rows.append((m.group(1), m.group(2), (m.group(3) or '').strip()))
+    keys = [k for k, _, _ in rows]
+    return rows if rows and len(set(keys)) == len(keys) and any(c for _, _, c in rows) else None
+
+def commented_config_block(text, subject):
+    """The fields block for _commented_config: label = the parameter name as written, value = the value as
+    written, then its comment after a dash. None when the text is not such a configuration."""
+    rows = _commented_config(text)
+    if not rows: return None
+    return OrderedDict([('type', 'fields'), ('subject', subject),
+                        ('entries', [{'label': k, 'value': f'{v} \u2014 {c}' if c else v} for k, v, c in rows])])
+
 def structured_text(t, path, heading, level=2):
     """text_to_blocks for a chapters 5-6 subsection body: YAML written as text (a run at the margin,
     an indented mapping after a lead-in, merged siblings) becomes headings, prose, lists and fields
@@ -452,8 +472,14 @@ def structured_text(t, path, heading, level=2):
             try: m = yaml.load(str(b['text']), Loader=yaml.BaseLoader)     # scalars stay as written
             except yaml.YAMLError: m = None
             if isinstance(m, dict) and m and _yaml_comments_lost(str(b['text']), m):
-                # chapter 4 (4.06): a configuration written as YAML, with comments - structure would drop the
-                # comments and relabel the parameter names, so it stays a yaml code block, as written
+                # chapter 4 (4.06): a configuration written as YAML, with comments. Plain structure would drop
+                # the comments and relabel the parameter names, so a flat one becomes fields that keep both;
+                # anything else stays a yaml code block, as written (reported)
+                fb = commented_config_block(str(b['text']), cont['heading'])
+                if fb is not None:
+                    R.add('classified', path=path, kind='yaml-config-with-comments->fields', text=str(b['text'])[:300])
+                    _y_add(cont, ('block', fb))
+                    continue
                 R.add('classified', path=path, kind='yaml-with-comments-kept-as-code(yaml)', text=str(b['text'])[:300])
                 m = None
             if isinstance(m, dict) and m and not _is_sigma(m):
