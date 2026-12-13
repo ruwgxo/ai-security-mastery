@@ -21,11 +21,19 @@ class Report:
 R = Report()
 
 # ── apostrophes ───────────────────────────────────────────────────────────────
+PRIME = re.compile(r"(?<![\w'])([A-Za-z])''(?=\()")      # f''(x): a second derivative, written with two prime marks
+
 def fix_text_apos(t, path):
     if "''" not in t: return t
+    for m in PRIME.finditer(t):          # chapter 2 (2.05): the Taylor term e^2 f''(x)/2 is notation, not a doubled apostrophe
+        R.add('notes', path=path, note="prime marks kept (second derivative, not a doubled apostrophe)", context=t[max(0, m.start()-25):m.end()+25].replace('\n', ' '))
+    keep = [m.start(0) + 1 for m in PRIME.finditer(t)]
+    out, i = [], 0
     for m in re.finditer(r"''", t):
+        if m.start() in keep: continue
         R.add('apostrophe_text', path=path, context=t[max(0, m.start()-25):m.end()+25].replace('\n', ' '))
-    return t.replace("''", "'")
+        out.append(t[i:m.start()] + "'"); i = m.end()
+    return ''.join(out) + t[i:]
 
 def fix_code_apos(code, path):
     """Fix only genuine bugs: glued string tokens, and '' between word chars in comments/strings."""
@@ -71,7 +79,8 @@ def _para_kinds(lines):
     kinds = []
     for i, l in enumerate(lines):
         k = _line_kind(l)
-        if k == 'item' and i > 0 and kinds[-1] not in ('item', 'cont') and not lines[i-1].rstrip().endswith(':'):
+        if k == 'item' and i > 0 and kinds[-1] not in ('item', 'cont') and not lines[i-1].rstrip().endswith(':') \
+                and not (F_RULES[0] and _f_author_break(lines[i-1], l)):
             R.add('wrap_marker_kept_as_text', line=l.strip()[:80])
             k = 'text'
         if k == 'indent' and kinds and kinds[-1] in ('item', 'cont'): k = 'cont'
@@ -113,8 +122,30 @@ def _e_units(lines):
             units.append(cur); cur = []
     return units
 
+def _f_author_break(prev, l):
+    """Chapters 1-2: the line before a list marker ended where the author broke it - the marker line's first
+    word would have fitted on it at the file's wrap width (family E's test) - so the marker starts an item."""
+    return not prev.endswith(' ') and len(prev.rstrip()) + 1 + len(l.split()[0]) <= E_WIDTH[0] - 8
+
 def _para_to_blocks(para, path):
     lines = para.split('\n')
+    if F_RULES[0]:
+        kinds = _para_kinds(lines)
+        if 'item' in kinds and set(kinds) <= {'text', 'item', 'cont'} and 'text' in kinds[kinds.index('item'):]:
+            # chapters 1-2: runs of text lines and runs of list items alternate in one paragraph ("Attack: ..."
+            # over numbered steps, then "Defense: ...") - each text run is prose, each item run a list
+            R.add('classified', path=path, kind='text-and-list-runs-split', text=para[:400])
+            out, i = [], 0
+            while i < len(lines):
+                j = i
+                if kinds[i] == 'text':
+                    while j < len(lines) and kinds[j] == 'text': j += 1
+                    out += _para_to_blocks('\n'.join(lines[i:j]), path)
+                else:
+                    while j < len(lines) and kinds[j] in ('item', 'cont'): j += 1
+                    out.append(_list_block(lines[i:j], path))
+                i = j
+            return out
     if len(lines) >= 3 and FENCE.match(lines[0]) and FENCE.match(lines[-1]):
         # chapter 7: a fenced example quoted in prose stays verbatim, fences included (they are part of the quote)
         R.add('classified', path=path, kind='fenced-paragraph->code(text)', text=para[:400])
@@ -327,7 +358,14 @@ def text_to_blocks(t, path):
         if not para.strip(): continue
         ind = min(len(l) - len(l.lstrip()) for l in para.split('\n') if l.strip())
         for b in _para_to_blocks(para, path):
-            if (b['type'] == 'code' and blocks and blocks[-1]['type'] == 'code' and blocks[-1]['lang'] == 'text'
+            if (F_RULES[0] and b['type'] == 'code' and b['lang'] == 'text' and blocks and blocks[-1]['type'] == 'code'
+                    and blocks[-1]['lang'] == 'python' and _py_source(str(blocks[-1]['text']) + '\n' + str(b['text']))
+                    and _e_python('', str(blocks[-1]['text']) + '\n' + str(b['text']))):
+                # chapters 1-2 (2.02): a paragraph at the margin that continues the code before it (its usage lines)
+                # is the same listing - one python block, the blank line between them kept
+                R.add('classified', path=path, kind='python-continuation-joined', text=str(b['text'])[:200])
+                blocks[-1]['text'] = Literal(str(blocks[-1]['text']) + '\n' + str(b['text']))
+            elif (b['type'] == 'code' and blocks and blocks[-1]['type'] == 'code' and blocks[-1]['lang'] == 'text'
                     and b['lang'] == 'text'):
                 blocks[-1]['text'] = Literal(str(blocks[-1]['text']) + '\n' + str(b['text']))
                 if '_paras' in blocks[-1]: blocks[-1]['_paras'].append((ind, str(b['text'])))
@@ -1070,7 +1108,12 @@ def d_node(key, val, path, legacy, level):
         if val and all(isinstance(r, dict) for r in val):
             return 'part', records_part(key, val, path, legacy)
         p = _y_part(key, path)
-        if all(isinstance(x, str) for x in val):
+        nums = _f_numbered(val)
+        if nums is not None:
+            # chapter 2 (2.24): "1. ..." .. "N. ..." strings - the numbers are positions, so an ordered list
+            R.add('classified', path=path, kind='numbered-strings->ordered-list', text=val[0][:120])
+            p['blocks'] = [{'type': 'list', 'style': 'ordered', 'items': [short(x, f'{path}[{i}]') for i, x in enumerate(nums)]}]
+        elif all(isinstance(x, str) for x in val):
             p['blocks'] = [{'type': 'list', 'style': 'bullet', 'items': str_list(val, path)}]
         else:
             for i, x in enumerate(val):
@@ -1083,6 +1126,12 @@ def d_node(key, val, path, legacy, level):
             p = _y_part(key, path)
             p['blocks'] = [code_block(val['code'], f'{path}.code', val['language'].lower())]
             d_children(p, OrderedDict((k, v) for k, v in val.items() if k not in ('language', 'code')), path, legacy, level)
+            return 'part', p
+        if F_RULES[0] and _f_steps(val):
+            # chapter 2: a mapping keyed 1..N with one-line values (steps, methodology) - the keys are positions
+            R.add('classified', path=path, kind='numbered-keys->ordered-list', text=str(list(val.values())[0])[:120])
+            p = _y_part(key, path)
+            p['blocks'] = [{'type': 'list', 'style': 'ordered', 'items': [short(v, f'{path}.{k}') for k, v in val.items()]}]
             return 'part', p
         if _simple_dict(val) and not any(_py_source(x) or _json_source(x) for x in val.values()):
             return 'block', fields_block(label(key), val, path, key=key)
@@ -1310,6 +1359,49 @@ def family_e(d, out, legacy, handled):
     out['prose_content'] = prose
     handled |= {'section_overview', 'topics', 'key_takeaways'}
 
+# ── family F (chapters 1-2: free-form section_content) ────────────────────────
+F_RULES = [False]      # chapters 1-2 only: numbered keys and "N. " strings are ordered lists
+
+def _f_numbered(val):
+    """Strings "1. ...", "2. ..." .. "N. ..." in order (family F only) -> the texts without the numbers, else None."""
+    if not (F_RULES[0] and val and all(isinstance(x, str) for x in val)): return None
+    ms = [re.match(r'(\d+)\. (.*)$', x.strip('\n'), re.S) for x in val]
+    if not all(ms) or [int(m.group(1)) for m in ms] != list(range(1, len(val) + 1)): return None
+    return [m.group(2) for m in ms]
+
+def _f_steps(val):
+    return (bool(val) and list(val) == list(range(1, len(val) + 1))
+            and all(isinstance(v, str) and '\n' not in v.strip() for v in val.values()))
+
+def is_family_f(d):
+    sc = d.get('section_content')
+    return isinstance(sc, dict) and bool(sc) and not all(str(k).startswith('subsection_') for k in sc)
+
+def family_f(d, out, legacy, summary_extra):
+    """Chapters 1-2 layout: section_content holds the whole section as free-form nested mappings. overview
+    (and why_this_matters) are overview parts; learning_objectives and prerequisites their slots; key_takeaways
+    (groups of lists) the summary's key_takeaways. Every other entry - topics, security_implications,
+    common_mistakes and hands_on_exercises (categorised records, code in their values), quick_reference, a
+    chapter preview - is a prose_content part in v1 order, its values resolved as in family E: YAML written as
+    text becomes headings, prose, lists and fields, a whole value that is Python a python block, pseudocode
+    and aligned columns text blocks, author line breaks kept at the file's wrap width; a mapping keyed 1..N
+    and "N. " strings in order are ordered lists."""
+    EMBED_PY[0] = True; E_RULES[0] = True; F_RULES[0] = True
+    sc = d['section_content']
+    ls = sorted(len(l.rstrip()) for s in _strings(sc) if '\n' in s.strip() for l in s.split('\n'))
+    E_WIDTH[0] = ls[int(len(ls) * 0.97)] if ls else 80
+    ov, parts = [], []
+    for k, v in sc.items():
+        path = f'section_content.{k}'
+        if k in ('overview', 'why_this_matters'): ov.append(d_top_part(k, v, path, legacy))
+        elif k == 'learning_objectives': out['learning_objectives'] = slot_objectives(v, path)
+        elif k == 'prerequisites': out['prerequisites'] = str_list(v, path) if isinstance(v, list) else {'groups': groups(v, path)}
+        elif k == 'key_takeaways' and isinstance(v, dict) and all(isinstance(x, list) for x in v.values()):
+            summary_extra['key_takeaways'] = groups(v, path)
+        else: parts.append(d_top_part(k, v, path, legacy))
+    if ov: out['overview'] = out.get('overview', []) + ov
+    if parts: out['prose_content'] = parts
+
 # ── top level ────────────────────────────────────────────────────────────────
 SECTION_INFO_KEYS = ['chapter', 'section', 'section_code', 'part', 'created', 'estimated_pages',
                      'estimated_reading_time', 'license', 'github', 'book']
@@ -1332,6 +1424,8 @@ def convert(src_path):
         v = di[k]
         if k in ('chapter', 'section'):
             n = int(re.split(r'[._]', str(v))[-1])          # chapter 4 writes '04_01'; int() would read 0401
+            if k == 'section' and re.fullmatch(r'\d{4}', str(v)) and int(str(v)[:2]) == int(str(di.get('chapter', -1))):
+                n = int(str(v)[2:])                          # chapters 1-2 write '0201' (chapter, then section)
             if str(v) != str(n): legacy[f'document_info.{k}'] = v
             v = n
         si['repository' if k == 'github' else k] = v
@@ -1366,6 +1460,8 @@ def convert(src_path):
         sc = d['section_content']; handled.add('section_content')
         if all(k.startswith('subsection_') for k in sc):
             out['prose_content'] = slot_parts(sc, 'section_content', structure_yaml=True)
+        elif is_family_f(d):
+            family_f(d, out, legacy, summary_extra)
         else:
             ov, parts = [], []
             for k, v in sc.items():

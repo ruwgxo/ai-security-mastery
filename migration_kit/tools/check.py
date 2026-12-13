@@ -14,8 +14,13 @@ def label(k):
     w = str(k).replace('_', ' ').split()
     return ' '.join(x.capitalize() if i == 0 or x not in STOP else x for i, x in enumerate(w))
 
+# Chapters 1-2 (family F): a marker line is also an item when the line before it ended where the author broke
+# it - the marker line's first word would have fitted on it at the file's wrap width (the 97th percentile of the
+# lengths of the lines of its multi-line strings), less a margin of 8.
+F_WIDTH = [0]
+
 def norm_v1(t):
-    t = t.replace("''", "'")
+    t = unq(t)
     t = re.sub(r'(?<=[A-Za-z0-9])-\n[ \t]*(?=[A-Za-z0-9])', '-', t)
     # Profile rule: a marker line is a list item only at the top of a paragraph, after a line ending
     # in ':', or after another item (or an indented continuation of one). Items' markers -> one token.
@@ -25,13 +30,19 @@ def norm_v1(t):
         if re.fullmatch(r'\n[ \t]*\n', para): out.append(para); continue
         lines = para.split('\n'); prev = None; res = []
         for i, l in enumerate(lines):
-            is_item = bool(M.match(l)) and (i == 0 or prev in ('item', 'cont') or lines[i-1].rstrip().endswith(':'))
+            is_item = bool(M.match(l)) and (i == 0 or prev in ('item', 'cont') or lines[i-1].rstrip().endswith(':')
+                                             or (F_WIDTH[0] and not lines[i-1].endswith(' ')
+                                                 and len(lines[i-1].rstrip()) + 1 + len(l.split()[0]) <= F_WIDTH[0] - 8))
             if is_item: res.append(M.sub(' \u2022 ', l)); prev = 'item'
             else:
                 prev = 'cont' if (prev in ('item', 'cont') and l[:1] in (' ', '\t')) else ('text' if l.strip() else prev)
                 res.append(l)
         out.append('\n'.join(res))
     return ''.join(out)
+
+def unq(t):
+    """A doubled apostrophe is one apostrophe, except prime marks: f''(x) is a second derivative (2.05)."""
+    return re.sub(r"(?<![\w'])([A-Za-z])''(?=\()", "\\1\ue000", t).replace("''", "'").replace("\ue000", "''")
 
 class Words(list):
     """A v1 text already reduced to the word tokens the profile maps it to (YAML written as text)."""
@@ -201,7 +212,7 @@ def _d_restate(n, legacy_out, path=''):
                    and not any(isinstance(x, str) and re.search(r'\n[ \t]*\n', x.strip('\n')) for r in n for x in r.values()))
         if uniform: return {'columns': [label(c) for c in n[0]], 'rows': [list(r.values()) for r in n]}
         return n                 # list items and record values are prose as written (not restructured)
-    if isinstance(n, str) and not _src(n): return Words(_ytext(n.replace("''", "'")))
+    if isinstance(n, str) and not _src(n): return Words(_ytext(unq(n)))
     return n
 
 def d_slots(d):
@@ -293,6 +304,51 @@ def e_slots(d):
         if top not in ('document_info', 'section_overview', 'topics', 'key_takeaways'): slots.setdefault(('UNMAPPED:' + top, 0), [])
     return slots
 
+# Profile map, restated for the chapters 1-2 layout (family F: free-form section_content): overview and
+# why_this_matters are overview parts; learning_objectives and prerequisites their slots; key_takeaways given
+# as groups of lists is the summary's key_takeaways; every other section_content entry (common_mistakes and
+# hands_on_exercises included - categorised records with code in their values) is a prose_content part in v1
+# order. Values inside follow the family D rules. A mapping keyed 1..N with one-line values, and strings
+# numbered "1. " .. "N. " in order, are ordered lists: the numbers are positions, not text.
+FAMILY_F = [False]
+
+def is_family_f(d):
+    sc = d.get('section_content')
+    return isinstance(sc, dict) and bool(sc) and not all(str(k).startswith('subsection_') for k in sc)
+
+def _f_kt_groups(v):
+    return isinstance(v, dict) and all(isinstance(x, list) for x in v.values())
+
+def _f_pre(n):
+    if isinstance(n, dict):
+        if n and list(n) == list(range(1, len(n) + 1)) and all(isinstance(x, str) and '\n' not in x.strip() for x in n.values()):
+            return list(n.values())
+        return {k: _f_pre(v) for k, v in n.items()}
+    if isinstance(n, list):
+        if n and all(isinstance(x, str) for x in n):
+            ms = [re.match(r'(\d+)\. (.*)$', x.strip('\n'), re.S) for x in n]
+            if all(ms) and [int(m.group(1)) for m in ms] == list(range(1, len(n) + 1)): return [m.group(2) for m in ms]
+        return [_f_pre(v) for v in n]
+    return n
+
+def f_restate(d):
+    leg = []; sc = d['section_content']
+    new = {k: (v if k in ('learning_objectives', 'prerequisites') or (k == 'key_takeaways' and _f_kt_groups(v))
+               else _d_restate(_f_pre(v), leg, k)) for k, v in sc.items()}
+    return dict(d, section_content=new)
+
+def f_slots(d):
+    slots = {}
+    add = lambda s, v, i=0: slots.setdefault((s, i), []).extend(leaves(v))
+    for k, v in d['section_content'].items():
+        if k in ('overview', 'why_this_matters'): add('overview', {k: v}, 1)
+        elif k in ('learning_objectives', 'prerequisites'): add(k, v)
+        elif k == 'key_takeaways' and _f_kt_groups(v): add('section_summary', v, 1)
+        else: add('prose_content', {k: v})
+    for top in d:
+        if top not in ('document_info', 'section_content'): slots.setdefault(('UNMAPPED:' + top, 0), [])
+    return slots
+
 def structure_subsections(d):
     """v1 with each subsection body (chapters 5-6 layout) reduced to its profile word stream."""
     sc = d.get('section_content')
@@ -300,7 +356,7 @@ def structure_subsections(d):
     new = {}
     for k, v in sc.items():
         if isinstance(v, dict) and isinstance(v.get('content'), str):
-            v = dict(v, content=Words(_ytext(v['content'].replace("''", "'"))))
+            v = dict(v, content=Words(_ytext(unq(v['content']))))
         new[k] = v
     return dict(d, section_content=new)
 
@@ -322,7 +378,7 @@ def v1_stream(d):
                 if isinstance(v, str) or (isinstance(v, dict) and 'takeaway' in v): out.append('\u2022')
                 w(v, k, path)
         elif isinstance(n, Words): out.extend(n)
-        elif isinstance(n, str) and k == 'rows': out.extend(words(n.replace("''", "'")))   # a table cell is a value, not a paragraph: '1. Schema' keeps its number
+        elif isinstance(n, str) and k == 'rows': out.extend(words(unq(n)))   # a table cell is a value, not a paragraph: '1. Schema' keeps its number
         elif isinstance(n, str): out.extend(words(norm_v1(n)))
         elif n is not None and not isinstance(n, bool): out.append(str(n))
     w(d); return out
@@ -484,7 +540,7 @@ def leaves(n, skip_num_keys=('number', 'count')):
                 if isinstance(v, str) or (isinstance(v, dict) and 'takeaway' in v): out.append(['\u2022'])
                 w(v, k)
         elif isinstance(n, Words): out.append(list(n))
-        elif isinstance(n, str) and k == 'rows': out.append(words(n.replace("''", "'")))   # table cell: no list-marker normalisation
+        elif isinstance(n, str) and k == 'rows': out.append(words(unq(n)))   # table cell: no list-marker normalisation
         elif isinstance(n, str): out.append(words(norm_v1(n)))
         elif n is not None and not isinstance(n, bool) and k not in skip_num_keys: out.append([str(n)])
     w(n, None); return out
@@ -519,6 +575,7 @@ def takeaways_as_list(d):
     return dict(d, key_takeaways=list(kt.values()))
 
 def v1_slots(d):
+    if FAMILY_F[0]: return f_slots(d)
     if FAMILY_E[0]: return e_slots(d)
     if FAMILY_D[0]: return d_slots(d)
     slots = {}
@@ -569,11 +626,17 @@ def main(a, b):
     def strs(n):
         if isinstance(n, dict): [strs(x) for x in n.values()]
         elif isinstance(n, list): [strs(x) for x in n]
-        elif isinstance(n, str) and '\n' in n: V1_STRINGS.append(n.replace("''", "'"))
+        elif isinstance(n, str) and '\n' in n: V1_STRINGS.append(unq(n))
     strs(v1)
     FAMILY_E[0] = is_family_e(v1)
-    FAMILY_D[0] = is_family_d(v1) or FAMILY_E[0]          # chapter 3 prose follows chapter 4's text rules
-    if FAMILY_E[0]: v1 = e_restate(v1)
+    FAMILY_F[0] = is_family_f(v1)
+    FAMILY_D[0] = is_family_d(v1) or FAMILY_E[0] or FAMILY_F[0]     # chapters 1-3 prose follows chapter 4's text rules
+    if FAMILY_F[0]:
+        ls = sorted(len(l.rstrip()) for t in _flat_values(v1['section_content'])
+                    if isinstance(t, str) and '\n' in t.strip() for l in t.split('\n'))
+        F_WIDTH[0] = ls[int(len(ls) * 0.97)] if ls else 80
+        v1 = f_restate(v1)
+    elif FAMILY_E[0]: v1 = e_restate(v1)
     elif FAMILY_D[0]:     # the text stream compares the same restated values the slots do
         _leg = []
         v1 = {k: (_d_restate(v, _leg, k) if k not in ('document_info', 'section_overview', 'exercises', 'connections', 'further_reading', 'deliverables') else v) for k, v in v1.items()}
@@ -583,7 +646,7 @@ def main(a, b):
     tk = takeaways_as_list(v1); res['takeaway_numbering'] = 'ok' if tk is not None else 'NOT 1..n'; v1 = tk or v1
     if kt_strings is not None:     # each v2 term/definition must rejoin to its v1 string exactly
         got = [f"{x.get('term')}: {x.get('definition')}" for x in (v2.get('section_summary') or {}).get('key_terms') or []]
-        want = [' '.join(s.replace("''", "'").split()) for s in kt_strings]
+        want = [' '.join(unq(s).split()) for s in kt_strings]
         res['key_terms_rejoin'] = 'match' if [' '.join(g.split()) for g in got] == want else {'v1': want, 'v2': got}
     keys = list(v2)
     res['layout_keys_in_profile_order'] = all(k in ORDER for k in keys) and keys == sorted(keys, key=ORDER.index)
@@ -674,7 +737,7 @@ def main(a, b):
     fm = re.search(r'section_(\d+)_(\d+)', b.split('/')[-1])     # the numbers section_info carries are the file's
     si = v2.get('section_info') or {}
     res['section_numbers_match_filename'] = not fm or (si.get('chapter') == int(fm.group(1)) and si.get('section') == int(fm.group(2)))
-    res['title_identical'] = v2.get('title') == v1['document_info']['title'].replace("''", "'")
+    res['title_identical'] = v2.get('title') == unq(v1['document_info']['title'])
     res['updated_equals_created'] = str(v2.get('updated')) == str(v1['document_info']['created'])
     v1tags = list(v1['document_info'].get('tags') or []) + list((v1.get('metadata') or {}).get('tags') or [])
     res['tags_preserved'] = list(dict.fromkeys(v1tags)) == (v2.get('tags') or [])

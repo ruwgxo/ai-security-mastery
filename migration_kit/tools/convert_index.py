@@ -71,6 +71,17 @@ def topic_layout(d):
 def convert(src):
     d = [x for x in yaml.safe_load_all(open(src)) if x is not None]
     assert len(d) == 1; d = d[0]
+    wrap = [k for k in d if k != 'document_info']
+    if len(wrap) == 1 and re.fullmatch(r'chapter_\d+_index', wrap[0]) and isinstance(d[wrap[0]], dict):
+        # chapters 1-2: the whole index sits under a chapter_NN_index key; the profile lifts it to the top
+        C.R.add('notes', path=wrap[0], note='chapter_NN_index wrapper lifted; its keys are top-level keys')
+        d = OrderedDict([('document_info', d['document_info'])] + list(d[wrap[0]].items()))
+        # and their text follows the chapters 1-2 list rule: a marker line after a line the author broke (at the
+        # index's own wrap width) starts an item, so a value holding one keeps its lines
+        C.F_RULES[0] = True
+        ls = sorted(len(l.rstrip()) for t in C._strings({k: v for k, v in d.items() if k != 'document_info'})
+                    if '\n' in t.strip() for l in t.split('\n'))
+        C.E_WIDTH[0] = ls[int(len(ls) * 0.97)] if ls else 80
     extra_tags = []
     if 'chapter_topics' in d and isinstance(d.get('sections'), dict): d, extra_tags = topic_layout(d)
     di = d['document_info']
