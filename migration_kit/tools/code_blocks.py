@@ -56,7 +56,7 @@ def main():
         if not new_texts: continue
         for n in sorted(new_texts, reverse=True):
             a, z, ind = spans[n]
-            lines[a:z] = [(ind + l) if l.strip() else '' for l in new_texts[n].rstrip('\n').split('\n')]
+            lines[a:z] = [(ind + l) if l else '' for l in new_texts[n].rstrip('\n').split('\n')]   # keep whitespace-only lines
         out = '\n'.join(lines)
         after = yaml.safe_load(out)
         b1, b2 = copy.deepcopy(tree), copy.deepcopy(after)

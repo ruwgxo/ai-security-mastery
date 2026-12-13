@@ -90,6 +90,28 @@ def _wrap_width(lines, path):
 FENCE = re.compile(r'^\s*```[\w-]*\s*$')
 UNIT_START = re.compile(r'^\s*([A-Z][\w ().,/\u00d7=-]{0,40}:\s|[a-z_]{2,20}:\s|["\u201c]|===|\.\.\.)')
 ARROW_LEAD = re.compile(r'^\s*(→|->)\s*')
+ALIGNED = re.compile(r'[^\s.!?:] {2,}\S')      # a run of spaces inside a line, not after a sentence end
+E_WIDTH = [0]          # chapter 3: the wrap width of the file's multi-line text (family_e sets it)
+E_RULES = [False]      # chapter 3 (family E) only: aligned columns stay lines, scalar runs pool into fields, language+code
+                       # mappings are code; chapters 4-5 have a few aligned paragraphs folded in their form commits
+
+def _e_units(lines):
+    """Chapter 3: a line break is the author's when the next line's first word would have fitted on the
+    line at the chapter's wrap width (or the line ends in ':', or the next line starts a labelled unit);
+    such lines (formulas, parallel statements, worked steps) stay separate paragraphs, wrapped lines fold.
+    A paragraph wrapped narrower than the chapter, with lines as long as its own width, breaks only after a
+    sentence end; a quotation, and a line the author ended with a space (a wrap), are never split."""
+    units, cur = [], []
+    narrow = max(len(l.rstrip()) for l in lines) < 0.8 * E_WIDTH[0]
+    for i, l in enumerate(lines):
+        cur.append(l)
+        nxt = lines[i + 1] if i + 1 < len(lines) else None
+        if nxt is not None and (sum(x.count('"') for x in cur) % 2 or l.endswith(' ')): continue   # a trailing space marks a wrap
+        fits = nxt is not None and nxt.split() and len(l.rstrip()) + 1 + len(nxt.split()[0]) <= E_WIDTH[0] - 8
+        if nxt is None or (fits and (narrow or re.search(r'[.!?;)"\']$', l.rstrip()))) \
+                or l.rstrip().endswith(':') or (narrow and UNIT_START.match(nxt)):
+            units.append(cur); cur = []
+    return units
 
 def _para_to_blocks(para, path):
     lines = para.split('\n')
@@ -107,6 +129,17 @@ def _para_to_blocks(para, path):
             R.add('classified', path=path, kind='arrow-led-wrap-line-kept-as-prose', text=para[:400])
             kinds = ['text'] * len(lines)
     ks = set(kinds)
+    if E_RULES[0] and ks <= {'text'} and len(lines) >= 2 and any(ALIGNED.search(l) for l in lines):
+        # chapter 3: spaces inside a line align columns (worked values, formulas with notes, small matrices);
+        # wrapped prose never has them, so the lines are the author's and stay as written
+        R.add('classified', path=path, kind='aligned-columns->code(text)', text=para[:400])
+        return [{'type': 'code', 'lang': 'text', 'text': Literal(para.rstrip() + '\n')}]
+    if E_RULES[0] and ks <= {'text'} and len(lines) >= 2:
+        units = _e_units(lines)
+        if len(units) > 1:
+            R.add('classified', path=path, kind='author-line-breaks-kept-as-line-paragraphs', text=para[:400])
+            return [{'type': 'prose', 'text': Folded(join_lines(u, path))} for u in units]
+        return [{'type': 'prose', 'text': Folded(join_lines(lines, path))}]
     if ks <= {'text'}:
         width = _wrap_width(lines, path)
         short = [i for i, l in enumerate(lines[:-1]) if len(l.rstrip()) < 0.6 * width]
@@ -422,7 +455,7 @@ def _y_value(key, v, path, level):
         if blocks: p['blocks'] = blocks
     elif EMBED_PY[0] and isinstance(v, str) and (_py_source(v) or _json_source(v)):
         # chapter 4 (4.07): "code_sketch: |" written inside a text value - the sketch is code, verbatim
-        p['blocks'] = [_d_code(v, path, 'python' if _py_source(v) else 'json')]
+        p['blocks'] = [_d_code(v, path, ('python' if not E_RULES[0] or _e_python(key, v) else 'text') if _py_source(v) else 'json')]
     else:
         b, parts = structured_text(v, path, p['heading'], level)
         if b: p['blocks'] = b
@@ -547,6 +580,13 @@ def prose_value(t, path):
         if set(_para_kinds(p.split('\n'))) & {'item', 'pre', 'indent', 'cont'}:
             R.add('classified', path=path, kind='structured-text-in-single-prose-slot', text=p[:300])
     joined = [join_lines(p.split('\n'), path) for p in paras]
+    if E_RULES[0]:          # chapter 3: the author's line breaks (see _e_units) are paragraph breaks here too
+        joined = []
+        for p in paras:
+            ls = p.split('\n')
+            us = _e_units(ls) if len(ls) >= 2 and set(_para_kinds(ls)) <= {'text'} else [ls]
+            if len(us) > 1: R.add('classified', path=path, kind='author-line-breaks-kept-as-line-paragraphs', text=p[:400])
+            joined += [join_lines(u, path) for u in us]
     if len(joined) > 1: R.add('notes', path=path, note=f'{len(joined)} paragraphs kept in one folded scalar')
     s = '\n'.join(joined)
     return Folded(s) if len(s) > 90 or '\n' in t.strip() else s
@@ -621,6 +661,8 @@ def _simple_dict(d):
             if re.search(r'\n[ \t]*\n', s): return False
             if any(_line_kind(l) in ('item', 'pre', 'indent') for l in s.split('\n')): return False
             if '\n' in s and _broken_lines(s.split('\n')): return False
+            if E_RULES[0] and any(p.count('\n') and any(ALIGNED.search(l) for l in p.split('\n'))
+                                  for p in re.split(r'\n[ \t]*\n', s)): return False     # chapter 3: aligned columns
     return True
 
 def _item_subject(x, i):
@@ -974,6 +1016,16 @@ def _py_source(t):
     return any(isinstance(n, _PY_STMT) or (isinstance(n, ast.AnnAssign) and n.value is not None)
                or (isinstance(n, ast.Expr) and isinstance(n.value, (ast.Call, ast.Await))) for n in tree.body)
 
+def _e_python(key, t):
+    """Chapter 3: whole-value Python source that is really Python, not pseudocode in its shape."""
+    if key == 'pseudocode' or key.endswith('_pseudocode'): return False
+    try: tree = compile(t, '<value>', 'exec', ast.PyCF_ONLY_AST)
+    except (SyntaxError, ValueError): return False
+    try: compile(t, '<value>', 'exec')
+    except SyntaxError: return False                              # e.g. return outside a function
+    return not any(isinstance(n, ast.AnnAssign) and n.value is None and isinstance(n.target, ast.Name)
+                   and n.target.id[:1].isupper() for n in tree.body)
+
 def _json_source(t):
     """A whole value that is a JSON object or array written over several lines (a log schema)."""
     if not isinstance(t, str) or '\n' not in t.strip() or t.lstrip()[:1] not in '{[': return False
@@ -1001,7 +1053,10 @@ def d_node(key, val, path, legacy, level):
             R.add('classified', path=path, kind='structured-security-note->part (a callout holds prose only)', text=val[:200])
         p = _y_part(key, path)
         if _json_source(val): p['blocks'] = [_d_code(val, path, 'json')]
-        elif _py_source(val): p['blocks'] = [_d_code(val, path, 'python')]
+        elif _py_source(val):
+            # chapter 3: pseudocode (a pseudocode key, a return outside any function, a "Then: ..." label
+            # line) is written in Python's shape but is not Python: a text block, lines as written
+            p['blocks'] = [_d_code(val, path, 'python' if not E_RULES[0] or _e_python(key, val) else 'text')]
         elif re.search(r'(^|_)template$', key) and '\n' in val.strip():
             # 4.17: a prompt template is the literal text the model receives - verbatim, lines as written
             R.add('classified', path=path, kind='prompt-template->code(text)', text=val[:200])
@@ -1022,6 +1077,13 @@ def d_node(key, val, path, legacy, level):
                 _y_add(p, d_node(f'{key}_{i + 1}', x, f'{path}[{i}]', legacy, level + 1))
         return 'part', p
     if isinstance(val, dict):
+        if E_RULES[0] and isinstance(val.get('code'), str) and isinstance(val.get('language'), str):
+            # chapter 3 (3.01): a code example with notes (language, code, strength, weakness) - the code is a
+            # block in its language; the other keys follow it as d_children places them
+            p = _y_part(key, path)
+            p['blocks'] = [code_block(val['code'], f'{path}.code', val['language'].lower())]
+            d_children(p, OrderedDict((k, v) for k, v in val.items() if k not in ('language', 'code')), path, legacy, level)
+            return 'part', p
         if _simple_dict(val) and not any(_py_source(x) or _json_source(x) for x in val.values()):
             return 'block', fields_block(label(key), val, path, key=key)
         p = _y_part(key, path)
@@ -1038,11 +1100,27 @@ def d_children(p, val, path, legacy, level):
     """Children of a mapping into part p in v1 order. A title is the part's heading; pages and
     estimated_loc (counts) go to legacy."""
     if level >= 6: R.add('defects', path=path, issue='nesting deeper than heading level 6')
+    pending = []
+    def flush():
+        if pending: _y_add(p, ('block', _y_fields(p['heading'], list(pending), path))); pending.clear()
     for k, v in val.items():
         if k == 'title' and isinstance(v, str) and p.get('heading') == short(v, f'{path}.title'): continue
         if k in D_META and isinstance(v, (int, float)) and not isinstance(v, bool):
             legacy[f'{path}.{k}'] = v; continue
+        if E_RULES[0] and not p.get('parts') and _e_poolable(k, v):
+            # chapter 3: plain values ahead of the first sub-part are one fields block (subject: the part's
+            # heading), as chapters 5-6 do, instead of a heading over each short value
+            pending.append((k, v)); continue
+        flush()
         _y_add(p, d_node(k, v, f'{path}.{k}', legacy, level + 1))
+    flush()
+
+def _e_poolable(k, v):
+    if isinstance(v, bool) or not isinstance(v, (str, int, float)): return False
+    if k.startswith('security_') or k == 'key_point' or k == 'title': return False      # callouts and headings stay
+    if isinstance(v, str):
+        return _fieldable(v) and not (_py_source(v) or _json_source(v) or re.search(r'(^|_)template$', k))
+    return True
 
 def d_top_part(key, val, path, legacy):
     """A top-level mapping (content.subsection_N, implementation, a 4.17 phase, a 4.18 summary
@@ -1129,6 +1207,12 @@ def family_d(d, out, legacy, handled):
                 isinstance(g, dict) and g and all(isinstance(r, dict) and 'path' in r and 'code' not in r for r in g.values()) for g in v.values()):
             out['artifacts'] = d_artifacts(v, legacy)
         elif top == 'purpose' and isinstance(v, str): overview.append(d_top_part(top, v, top, legacy))     # 4.18
+        elif top == 'summary_overview' and isinstance(v, dict):
+            # 3.21: the chapter summary's own section_overview - title and number restate the document's (legacy),
+            # every other entry is an overview part
+            for k, x in v.items():
+                if k in ('title', 'number') and isinstance(x, (str, int, float)): legacy[f'{top}.{k}'] = x
+                else: overview.append(d_top_part(k, x, f'{top}.{k}', legacy))
         elif top in ('implementation', 'key_concepts_summary') or isinstance(v, (dict, list)) or (isinstance(v, str) and len(v.split()) > 12):
             prose.append(d_top_part(top, v, top, legacy))
         else: continue
@@ -1143,6 +1227,88 @@ def family_d(d, out, legacy, handled):
         if 'further_reading' in con: con.move_to_end('further_reading')
     if overview: out['overview'] = out.get('overview', []) + overview
     if prose: out['prose_content'] = prose
+
+# ── family E (chapter 3: section_overview / topics / key_takeaways) ───────────
+def is_family_e(d):
+    return isinstance(d.get('topics'), list) and not is_family_d(d)
+
+def e_code_item(v):
+    """A chapter 3 implementation entry: exactly a language and the code written in it."""
+    return isinstance(v, dict) and set(v) == {'language', 'code'} and isinstance(v['code'], str)
+
+def e_topic(i, t, legacy):
+    """One chapter 3 topic -> a numbered prose_content part (number from topic_number, heading from its title,
+    id topic_N). Its overview is the part's opening blocks; each content entry is a sub-part (or a fields block)
+    as family D resolves it, in v1 order; implementation is a sub-part with one sub-part per entry, each a
+    code block in the entry's language; any other key (security_implications, key_insights) as family D."""
+    path = f'topics[{i}]'
+    p = OrderedDict()
+    p['number'] = str(t.get('topic_number', i + 1))
+    p['heading'] = short(t['title'], f'{path}.title')
+    p['id'] = f'topic_{p["number"]}'
+    for k, v in t.items():
+        kp = f'{path}.{k}'
+        if k in ('topic_number', 'title'): continue
+        if k == 'overview' and isinstance(v, str):
+            b, parts = structured_text(v, kp, p['heading'], 3)
+            for x in b: _y_add(p, ('block', x))
+            for x in parts: _y_add(p, ('part', x))
+        elif k == 'content' and isinstance(v, dict):
+            for kk, vv in v.items(): _y_add(p, d_node(kk, vv, f'{kp}.{kk}', legacy, 3))
+        elif k == 'implementation' and isinstance(v, dict):
+            ip = _y_part(k, kp)
+            for kk, vv in v.items():
+                if e_code_item(vv):
+                    sp = _y_part(kk, f'{kp}.{kk}')
+                    sp['blocks'] = [code_block(vv['code'], f'{kp}.{kk}.code', str(vv['language']).lower())]
+                    _y_add(ip, ('part', sp))
+                else: _y_add(ip, d_node(kk, vv, f'{kp}.{kk}', legacy, 4))
+            _y_add(p, ('part', ip))
+        else: _y_add(p, d_node(k, v, kp, legacy, 3))
+    return p
+
+def _strings(o):
+    if isinstance(o, str): yield o
+    elif isinstance(o, dict):
+        for v in o.values(): yield from _strings(v)
+    elif isinstance(o, list):
+        for v in o: yield from _strings(v)
+
+def family_e(d, out, legacy, handled):
+    """Chapter 3 layout. section_overview: title restates the document title and number the section number
+    (legacy); learning_objectives and prerequisites (groups of lists) are their slots; purpose and
+    key_transitions are overview parts. Each topic is a prose_content part (e_topic). key_takeaways:
+    common_mistakes records (mistake, fix) are the common_mistakes slot; integration_with_book and
+    looking_ahead are connections; the rest (critical_concepts, actionable_steps, security_principles - lists
+    of records) is one prose_content part after the topics, records as tables as in family D; final_thoughts
+    (a closing note, often a lead-in and a list) is the last part, so its lists stay lists."""
+    EMBED_PY[0] = True
+    E_RULES[0] = True
+    ls = sorted(len(l.rstrip()) for s in _strings(d) if '\n' in s.strip() for l in s.split('\n'))
+    E_WIDTH[0] = ls[int(len(ls) * 0.97)] if ls else 80
+    so = d.get('section_overview') or {}
+    ov = []
+    for k, v in so.items():
+        p = f'section_overview.{k}'
+        if k == 'title': continue                                     # legacy (convert)
+        if k == 'number': legacy[p] = v
+        elif k == 'learning_objectives': out['learning_objectives'] = slot_objectives(v, p)
+        elif k == 'prerequisites': out['prerequisites'] = str_list(v, p) if isinstance(v, list) else {'groups': groups(v, p)}
+        else: ov.append(d_top_part(k, v, p, legacy))
+    if ov: out['overview'] = out.get('overview', []) + ov
+    prose = [e_topic(i, t, legacy) for i, t in enumerate(d['topics'])]
+    rest, last = OrderedDict(), None
+    for k, v in (d.get('key_takeaways') or {}).items():
+        p = f'key_takeaways.{k}'
+        if k == 'common_mistakes' and isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+            out['common_mistakes'] = slot_mistakes(v, p)
+        elif k in ('integration_with_book', 'looking_ahead'): out.setdefault('connections', OrderedDict())[k] = _con_value(v, p)
+        elif k == 'final_thoughts': last = d_top_part(k, v, p, legacy)
+        else: rest[k] = v
+    if rest: prose.append(d_top_part('key_takeaways', rest, 'key_takeaways', legacy))
+    if last is not None: prose.append(last)
+    out['prose_content'] = prose
+    handled |= {'section_overview', 'topics', 'key_takeaways'}
 
 # ── top level ────────────────────────────────────────────────────────────────
 SECTION_INFO_KEYS = ['chapter', 'section', 'section_code', 'part', 'created', 'estimated_pages',
@@ -1183,7 +1349,9 @@ def convert(src_path):
     if 'title' in so: legacy['section_overview.title'] = so['title']
     if so.get('one_line_summary'): out['lead'] = prose_value(so['one_line_summary'], 'section_overview.one_line_summary')
     fam_d = is_family_d(d)
+    fam_e = is_family_e(d)
     if fam_d and isinstance(so.get('prerequisites'), list): so = OrderedDict((k, v) for k, v in so.items() if k != 'prerequisites')
+    if fam_e: so = {}                                   # chapter 3: family_e places every section_overview entry
     if so: ov = slot_overview(so, 'section_overview'); ov and out.__setitem__('overview', ov + out.get('overview', []))
     if 'learning_objectives' in d: out['learning_objectives'] = slot_objectives(d['learning_objectives'], 'learning_objectives')
     if 'prerequisites' in d:
@@ -1191,6 +1359,7 @@ def convert(src_path):
     handled = {'document_info', 'section_overview', 'learning_objectives', 'prerequisites'}
     if isinstance(d.get('content'), dict) and 'code_examples' in d: family_c(d, out, legacy, handled)   # chapter 7
     if fam_d: family_d(d, out, legacy, handled)                                                     # chapter 4
+    if fam_e: family_e(d, out, legacy, handled)                                                     # chapter 3
     summary_extra = OrderedDict()
     if 'prose_content' in d: out['prose_content'] = slot_parts(d['prose_content'], 'prose_content'); handled.add('prose_content')
     if 'section_content' in d:                      # chapters 1-2 (free-form) and 5-6 (subsection_N)
@@ -1246,7 +1415,7 @@ def convert(src_path):
             out['next'] = next_section(ss['next_section'], 'section_summary.next_section')
             ss = OrderedDict((k, v) for k, v in ss.items() if k != 'next_section')
         if ss: out['section_summary'] = slot_summary(ss, 'section_summary')
-    if 'key_takeaways' in d:
+    if 'key_takeaways' in d and 'key_takeaways' not in handled:
         kt = d['key_takeaways']; handled.add('key_takeaways')
         if isinstance(kt, dict) and 'items' in kt:
             nums = [x.get('number') for x in kt['items']]
@@ -1276,7 +1445,7 @@ def convert(src_path):
                                                 OrderedDict((kk, short(vv, f'connections.{k}') if isinstance(vv, str) else vv) for kk, vv in x.items()) for x in v]
             else: con[k] = v
     for k in d:
-        if k.startswith('preview_'):
+        if k.startswith('preview_') and k not in handled:       # 3.21: a preview mapping with no text is a family D part
             if 'next' in out: R.add('defects', path=k, issue='more than one preview key')
             out['next'] = slot_next(k, d[k], k); handled.add(k)
     if 'metadata' in d:

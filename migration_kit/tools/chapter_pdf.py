@@ -34,6 +34,13 @@ EMOJI_FONT = os.environ.get('EMOJI_FONT') or next((p for p in [
     if os.path.exists(p)), None)
 if EMOJI_FONT:
     pdfmetrics.registerFont(TTFont('Emoji', EMOJI_FONT)); CMAP['Emoji'] = pdfmetrics.getFont('Emoji').face.charToGlyph
+# Other scripts in examples (chapter 3's Unicode homoglyphs and CJK tokenization: Coptic, Cherokee, Han):
+# FALLBACK_FONTS lists TrueType fonts (paths separated by os.pathsep, e.g. Noto Sans Coptic, Cherokee
+# and SC from google/fonts), tried in order after the emoji font.
+FALLBACKS = []
+for i, path in enumerate(p for p in os.environ.get('FALLBACK_FONTS', '').split(os.pathsep) if p):
+    pdfmetrics.registerFont(TTFont(f'Fallback{i}', path)); CMAP[f'Fallback{i}'] = pdfmetrics.getFont(f'Fallback{i}').face.charToGlyph
+    FALLBACKS.append(f'Fallback{i}')
 
 import reportlab.pdfbase.ttfonts as _ttf
 def _to_unicode_cmap(fontname, subset):
@@ -51,7 +58,8 @@ _ttf.makeToUnicodeCMap = _to_unicode_cmap
 
 def fallback(markup, font):
     """Wrap characters the style's font cannot draw in a font that can (markup is already escaped):
-    DejaVu Sans for symbols the serif lacks (chapter 5's double angle brackets), else the emoji font.
+    DejaVu Sans for symbols the serif lacks (chapter 5's double angle brackets), else the emoji font,
+    else the first FALLBACK_FONTS font that has the character.
     Text with no such characters is returned unchanged."""
     have = CMAP.get(font.replace('-B', '')) or CMAP.get(font, {})
     if all(ord(c) in have or c in '\n\t' for c in markup): return markup
@@ -59,7 +67,7 @@ def fallback(markup, font):
         if ord(c) in have or c in '\n\t': return None
         if ord(c) in CMAP['Sans']: return 'Sans'
         if 'Emoji' in CMAP and ord(c) in CMAP['Emoji']: return 'Emoji'
-        return None
+        return next((f for f in FALLBACKS if ord(c) in CMAP[f]), None)
     out, inside = [], None
     for c in markup:
         f = pick(c)

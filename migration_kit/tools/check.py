@@ -220,10 +220,77 @@ def d_slots(d):
         elif top == 'deliverables' and isinstance(v, dict) and all(isinstance(g, dict) and all(isinstance(r, dict) and 'path' in r and 'code' not in r for r in g.values()) for g in v.values()):
             add('artifacts', v)
         elif top == 'purpose' and isinstance(v, (str, Words)): slots.setdefault(('overview', 1), []).extend(leaves(v))
+        elif top == 'summary_overview' and isinstance(v, dict):     # 3.21: title and number restate the document's
+            for k, x in v.items():
+                if k in ('title', 'number'): continue
+                slots.setdefault(('overview', 1), []).extend(leaves({k: x}))
         elif isinstance(v, (dict, list)) or isinstance(v, Words) or (isinstance(v, str) and len(v.split()) > 12): add('prose_content', v)
         else: slots.setdefault(('UNMAPPED:' + top, 0), []).extend(leaves(v))
     for top in ('connections', 'further_reading'):
         if top in d: add('connections', d[top])
+    return slots
+
+# Profile map, restated for the chapter 3 layout (family E: section_overview / topics / key_takeaways):
+# section_overview.title and number restate the document's title and section number (legacy);
+# learning_objectives and prerequisites are their slots; every other section_overview entry is an overview
+# part. Each topic is a prose_content part: its topic_number is the part's number and its title the heading;
+# an implementation entry that is exactly a language and code is a code block in that language (the code is
+# compared as text; the language is the block's lang, checked in part_code_langs). key_takeaways:
+# common_mistakes records are the common_mistakes slot; integration_with_book and looking_ahead are
+# connections; every other entry is one prose_content part after the topics, and final_thoughts the last
+# part. Values inside parts follow the family D rules (records with one key order and scalars are tables,
+# YAML written as text reduces to its values).
+FAMILY_E = [False]
+E_CODE_LANGS = []
+
+def is_family_e(d):
+    return isinstance(d.get('topics'), list) and not is_family_d(d)
+
+def _e_pre(n, key=None):
+    """Before the family D restatement: a mapping holding a language and code is a code block in that
+    language (recorded for part_code_langs; the language is the block's lang, not text) followed by its other
+    keys; its code is read as v2_stream reads a code block (no '' -> ': ''.join is valid Python). A number
+    under count or number is content here (3.02's pair counts), not a count sent to legacy."""
+    if isinstance(n, dict):
+        if isinstance(n.get('code'), str) and isinstance(n.get('language'), str):
+            E_CODE_LANGS.append((n['language'].lower(), n['code'])); c = n['code']
+            rest = {k: _e_pre(v, k) for k, v in n.items() if k not in ('language', 'code')}
+            return dict({'code block': Words(words(norm_v1(c)) if verbatim_v1(c) else words(c))}, **rest)
+        return {k: _e_pre(v, k) for k, v in n.items()}
+    if isinstance(n, list): return [_e_pre(v, key) for v in n]
+    if key in ('count', 'number') and isinstance(n, (int, float)) and not isinstance(n, bool): return Words([str(n)])
+    return n
+
+def e_restate(d):
+    leg = []; out = {}
+    for top, v in d.items():
+        if top == 'section_overview':
+            out[top] = {k: (x if k in ('title', 'number', 'learning_objectives', 'prerequisites') else _d_restate(x, leg, k))
+                        for k, x in v.items()}
+        elif top == 'topics':
+            out[top] = [{k: (x if k == 'topic_number' else _d_restate(_e_pre(x), leg, k)) for k, x in t.items()} for t in v]
+        elif top == 'key_takeaways' and isinstance(v, dict):
+            out[top] = {k: (x if k in ('common_mistakes', 'integration_with_book', 'looking_ahead') else _d_restate(x, leg, k))
+                        for k, x in v.items()}
+        else: out[top] = v
+    return out
+
+def e_slots(d):
+    slots = {}
+    add = lambda s, v, i=0: slots.setdefault((s, i), []).extend(leaves(v))
+    for k, v in (d.get('section_overview') or {}).items():
+        if k in ('title', 'number'): continue                            # legacy
+        if k in ('learning_objectives', 'prerequisites'): add(k, v)
+        else: add('overview', {k: v}, 1)
+    for t in d.get('topics') or []: add('prose_content', t)
+    kt = d.get('key_takeaways') or {}
+    for k, v in kt.items():
+        if k == 'common_mistakes' and isinstance(v, list) and all(isinstance(x, dict) for x in v): add('common_mistakes', v)
+        elif k in ('integration_with_book', 'looking_ahead'): add('connections', v)
+        elif k != 'final_thoughts': add('prose_content', v)
+    if 'final_thoughts' in kt: add('prose_content', kt['final_thoughts'])
+    for top in d:
+        if top not in ('document_info', 'section_overview', 'topics', 'key_takeaways'): slots.setdefault(('UNMAPPED:' + top, 0), [])
     return slots
 
 def structure_subsections(d):
@@ -452,6 +519,7 @@ def takeaways_as_list(d):
     return dict(d, key_takeaways=list(kt.values()))
 
 def v1_slots(d):
+    if FAMILY_E[0]: return e_slots(d)
     if FAMILY_D[0]: return d_slots(d)
     slots = {}
     fam_c = isinstance(d.get('content'), dict) and 'code_examples' in d
@@ -503,8 +571,10 @@ def main(a, b):
         elif isinstance(n, list): [strs(x) for x in n]
         elif isinstance(n, str) and '\n' in n: V1_STRINGS.append(n.replace("''", "'"))
     strs(v1)
-    FAMILY_D[0] = is_family_d(v1)
-    if FAMILY_D[0]:     # the text stream compares the same restated values the slots do
+    FAMILY_E[0] = is_family_e(v1)
+    FAMILY_D[0] = is_family_d(v1) or FAMILY_E[0]          # chapter 3 prose follows chapter 4's text rules
+    if FAMILY_E[0]: v1 = e_restate(v1)
+    elif FAMILY_D[0]:     # the text stream compares the same restated values the slots do
         _leg = []
         v1 = {k: (_d_restate(v, _leg, k) if k not in ('document_info', 'section_overview', 'exercises', 'connections', 'further_reading', 'deliverables') else v) for k, v in v1.items()}
     v1, kt_strings = split_key_terms(v1)
@@ -592,6 +662,15 @@ def main(a, b):
         return [str(x.get('language')).lower() for x in items if isinstance(x, dict) and 'code' in x and x.get('language')]
     l1 = langs(v1.get('implementations')) + langs(v1.get('deliverables')) + langs(v1.get('code_examples'))
     res['deliverable_langs'] = 'match' if all(a == b.get('lang') for a, b in zip(l1, [x for x in v2.get('deliverables') or []])) else 'MISMATCH'
+    if FAMILY_E[0]:          # each language+code entry is a code block in that language, text unchanged
+        got = []
+        def cb(n):
+            if isinstance(n, dict):
+                if n.get('type') == 'code': got.append((n.get('lang'), n.get('text')))
+                for x in n.values(): cb(x)
+            elif isinstance(n, list): [cb(x) for x in n]
+        cb(v2.get('prose_content'))
+        res['part_code_langs'] = 'match' if all((l, c) in got for l, c in E_CODE_LANGS) else [l for l, c in E_CODE_LANGS if (l, c) not in got]
     fm = re.search(r'section_(\d+)_(\d+)', b.split('/')[-1])     # the numbers section_info carries are the file's
     si = v2.get('section_info') or {}
     res['section_numbers_match_filename'] = not fm or (si.get('chapter') == int(fm.group(1)) and si.get('section') == int(fm.group(2)))
@@ -603,7 +682,8 @@ def main(a, b):
                    and not res['block_shape_errors'] and not acct and not res['unmapped_v1_keys'] and res['code_count_match'] and res['title_identical']
                    and res['updated_equals_created'] and res['tags_preserved'] and res['v1_ids_kept'] == 'all'
                    and res['deliverable_langs'] == 'match' and res['list_item_ids'] == 'match'
-                   and res.get('key_terms_rejoin', 'match') == 'match' and res['takeaway_numbering'] == 'ok')
+                   and res.get('key_terms_rejoin', 'match') == 'match' and res['takeaway_numbering'] == 'ok'
+                   and res.get('part_code_langs', 'match') == 'match')
     return res
 
 if __name__ == '__main__':
