@@ -1,7 +1,7 @@
 """Independent check for a migrated index: every v1 key path and value survives, document_info
 excepted (checked field by field), with whitespace/hyphen/apostrophe normalisation only."""
 import sys, re, json, yaml, collections
-from check import norm_v1
+from check import norm_v1, F_WIDTH, _flat_values
 def leaves(n, p=''):
     if isinstance(n, dict):
         for k, v in n.items(): yield from leaves(v, f'{p}.{k}')
@@ -10,8 +10,14 @@ def leaves(n, p=''):
     else: yield p, n
 def nt(v, src):
     if not isinstance(v, str): return str(v)
-    return ' '.join((norm_v1(v) if src else v).split())
+    return ' '.join((norm_v1(v) if src or '\n' in v.strip() else v).split())   # a v2 literal keeps line-start markers
 a = [x for x in yaml.safe_load_all(open(sys.argv[1])) if x][0]; b = yaml.safe_load(open(sys.argv[2]))
+_w = [k for k in a if k != 'document_info']
+if len(_w) == 1 and re.fullmatch(r'chapter_\d+_index', _w[0]) and isinstance(a[_w[0]], dict):
+    a = dict({'document_info': a['document_info']}, **a[_w[0]])     # chapters 1-2: the wrapper key is lifted (profile)
+    _ls = sorted(len(l.rstrip()) for t in _flat_values({k: v for k, v in a.items() if k != 'document_info'})
+                 if isinstance(t, str) and '\n' in t.strip() for l in t.split('\n'))
+    F_WIDTH[0] = _ls[int(len(_ls) * 0.97)] if _ls else 80              # and the chapters 1-2 list rule (check.F_WIDTH)
 res = {'file': sys.argv[2].split('/')[-1]}
 TOPIC = 'chapter_topics' in a and isinstance(a.get('sections'), dict)
 def topic_path(p):
