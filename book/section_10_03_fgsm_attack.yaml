@@ -457,7 +457,14 @@ deliverables:
           return (preds != y_true).float().mean().item()
 
 
-      # --- Minimal demo: toy linear classifier ---
+      # --- Demo task: a toy classifier trained on a small synthetic image task ---
+      # An untrained model on noise images gives numbers that mean nothing (it is
+      # wrong about most inputs before any attack). The demos in this chapter train
+      # ToyLinear for a few seconds on ten classes of blurred blob patterns, shifted,
+      # rescaled and noised, and attack only held-out images it classifies correctly.
+
+      import torch.nn.functional as F
+
 
       class ToyLinear(nn.Module):
           def __init__(self, n_features: int = 28 * 28, n_classes: int = 10):
@@ -468,32 +475,116 @@ deliverables:
               return self.fc(x.view(x.size(0), -1))
 
 
-      def demo() -> None:
-          torch.manual_seed(42)
-          model = ToyLinear()
+      def class_prototypes(n_classes: int = 10, size: int = 28, seed: int = 1234) -> Tensor:
+          '''One fixed pattern per class: three Gaussian blobs, peak 1.0.'''
+          g = torch.Generator().manual_seed(seed)
+          yy, xx = torch.meshgrid(torch.arange(size).float(), torch.arange(size).float(), indexing='ij')
+          protos = []
+          for _ in range(n_classes):
+              img = torch.zeros(size, size)
+              for _ in range(3):
+                  cy, cx = (torch.rand(2, generator=g) * (size - 8) + 4).tolist()
+                  s = float(torch.rand(1, generator=g) * 3 + 2)
+                  img += torch.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * s * s))
+              protos.append(img / img.max())
+          return torch.stack(protos)
+
+
+      def make_demo_dataset(n: int, seed: int = 0, noise: float = 0.3, shift: int = 3):
+          '''n images (n, 1, 28, 28) in [0, 1] and their labels, reproducible from seed.'''
+          protos = class_prototypes()
+          g = torch.Generator().manual_seed(seed)
+          y = torch.randint(0, len(protos), (n,), generator=g)
+          x = protos[y].clone()
+          dy = torch.randint(-shift, shift + 1, (n,), generator=g)
+          dx = torch.randint(-shift, shift + 1, (n,), generator=g)
+          for i in range(n):
+              x[i] = torch.roll(x[i], (int(dy[i]), int(dx[i])), (0, 1))
+          x = x * (0.6 + 0.4 * torch.rand(n, 1, 1, generator=g)) + noise * torch.randn(n, 28, 28, generator=g)
+          return x.clamp(0.0, 1.0).unsqueeze(1), y
+
+
+      def train_toy_model(model: Optional[nn.Module] = None, n_train: int = 3000, epochs: int = 10,
+                          seed: int = 0, data_seed: int = 0,
+                          labels_from: Optional[nn.Module] = None) -> nn.Module:
+          '''
+          Train model (default ToyLinear) on the demo task; returns it in eval mode.
+          labels_from: label the training images with this model's predictions instead
+          of the true labels (a surrogate built from n_train victim queries, Chapter 9).
+          '''
+          torch.manual_seed(seed)
+          model = model if model is not None else ToyLinear()
+          for layer in model.modules():          # initialise from seed, however the model was built
+              if hasattr(layer, 'reset_parameters'):
+                  layer.reset_parameters()
+          x, y = make_demo_dataset(n_train, seed=data_seed)
+          if labels_from is not None:
+              with torch.no_grad():
+                  y = labels_from(x).argmax(dim=1)
+          optimiser = torch.optim.Adam(model.parameters(), lr=1e-2 if isinstance(model, ToyLinear) else 3e-3)
+          for _ in range(epochs):
+              perm = torch.randperm(n_train)
+              for i in range(0, n_train, 64):
+                  idx = perm[i:i + 64]
+                  optimiser.zero_grad()
+                  F.cross_entropy(model(x[idx]), y[idx]).backward()
+                  optimiser.step()
           model.eval()
+          return model
 
-          # Synthetic batch: 16 samples, 1-channel 28x28 images
-          x = torch.rand(16, 1, 28, 28)
-          y = torch.randint(0, 10, (16,))
 
-          epsilons = [0.0, 2 / 255, 4 / 255, 8 / 255, 16 / 255]
-          print('FGSM demo -- ToyLinear on synthetic data')
-          print(f'{"epsilon":<12} {"success_rate":<14} {"mean_l_inf":<12}')
-          print('-' * 40)
+      def demo_setup(n_eval: int = 64, seed: int = 0, model: Optional[nn.Module] = None):
+          '''
+          A trained toy model and n_eval held-out images it classifies correctly.
+          Returns (model, x, y, clean_accuracy) where clean_accuracy is measured on
+          1,000 held-out images before the correct ones are selected.
+          '''
+          model = model if model is not None else train_toy_model(seed=seed)
+          x, y = make_demo_dataset(1000, seed=10_000 + seed)
+          with torch.no_grad():
+              correct = model(x).argmax(dim=1) == y
+          clean_acc = correct.float().mean().item()
+          return model, x[correct][:n_eval], y[correct][:n_eval], clean_acc
+
+
+      def demo_images_for(models, n_eval: int = 64, seed: int = 0):
+          '''
+          Held-out images that every model in models classifies correctly, for transfer
+          demos. Returns (x, y, accuracies) with each model's clean accuracy on 1,000 images.
+          '''
+          x, y = make_demo_dataset(1000, seed=10_000 + seed)
+          keep = torch.ones_like(y, dtype=torch.bool)
+          accs = []
+          with torch.no_grad():
+              for m in models:
+                  correct = m(x).argmax(dim=1) == y
+                  accs.append(correct.float().mean().item())
+                  keep &= correct
+          return x[keep][:n_eval], y[keep][:n_eval], accs
+
+
+      def demo() -> None:
+          model, x, y, clean_acc = demo_setup(n_eval=200)
+
+          epsilons = [0.0, 2 / 255, 4 / 255, 8 / 255, 16 / 255, 32 / 255]
+          print('FGSM demo -- ToyLinear trained on the synthetic demo task')
+          print(f'Clean accuracy on held-out images: {clean_acc:.3f}; attacking {len(x)} correctly classified images')
+          print(f'{"epsilon":<12} {"eps/255":<10} {"success_rate":<14} {"mean_l_inf":<12}')
+          print('-' * 50)
           for eps in epsilons:
               x_adv = fgsm(model, x, y, epsilon=eps)
               rate = attack_success_rate(model, x_adv, y)
               l_inf = (x_adv - x).abs().max().item()
-              print(f'{eps:<12.4f} {rate:<14.3f} {l_inf:<12.4f}')
+              print(f'{eps:<12.4f} {eps * 255:<10.0f} {rate:<14.3f} {l_inf:<12.4f}')
 
           # Targeted demo
           y_target = (y + 1) % 10  # shift each label by 1
-          x_adv_tgt = fgsm(model, x, y_target, epsilon=8 / 255, targeted=True)
-          with torch.no_grad():
-              tgt_preds = model(x_adv_tgt).argmax(dim=1)
-          tgt_success = (tgt_preds == y_target).float().mean().item()
-          print(f'\nTargeted FGSM (eps=8/255): target class success = {tgt_success:.3f}')
+          for eps in (8 / 255, 16 / 255):
+              x_adv_tgt = fgsm(model, x, y_target, epsilon=eps, targeted=True)
+              with torch.no_grad():
+                  tgt_preds = model(x_adv_tgt).argmax(dim=1)
+              tgt_success = (tgt_preds == y_target).float().mean().item()
+              print(f'Targeted FGSM (eps={eps * 255:.0f}/255): target class success = {tgt_success:.3f}')
 
 
       if __name__ == '__main__':
@@ -520,7 +611,7 @@ deliverables:
       import matplotlib.pyplot as plt
       from torch import Tensor
       from typing import List, Tuple
-      from fgsm_attack import fgsm, ToyLinear, attack_success_rate
+      from fgsm_attack import fgsm, attack_success_rate, demo_setup
 
 
       def psnr(x_orig: Tensor, x_adv: Tensor, max_val: float = 1.0) -> float:
@@ -597,11 +688,9 @@ deliverables:
 
 
       if __name__ == '__main__':
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(64, 1, 28, 28)
-          y = torch.randint(0, 10, (64,))
+          model, x, y, clean_acc = demo_setup(n_eval=200)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
 
           epsilons = [i / 255 for i in range(0, 33, 2)]
           success_rates, l_inf_vals, psnr_vals = sweep_epsilon(model, x, y, epsilons)
@@ -626,7 +715,7 @@ deliverables:
       import torch
       import matplotlib.pyplot as plt
       from typing import List
-      from fgsm_attack import fgsm, ToyLinear, attack_success_rate
+      from fgsm_attack import fgsm, attack_success_rate, demo_setup
 
 
       def targeted_success_rate(model, x, y_true, y_target, epsilon):
@@ -699,11 +788,9 @@ deliverables:
 
 
       if __name__ == '__main__':
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(64, 1, 28, 28)
-          y_true = torch.randint(0, 10, (64,))
+          model, x, y_true, clean_acc = demo_setup(n_eval=200)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
           y_target = (y_true + 1) % 10  # adjacent class as target
 
           epsilons = [i / 255 for i in range(0, 33, 2)]
@@ -740,7 +827,7 @@ deliverables:
       import torch.nn as nn
       import matplotlib.pyplot as plt
       from typing import List, Tuple
-      from fgsm_attack import fgsm, ToyLinear
+      from fgsm_attack import fgsm, train_toy_model, demo_images_for
 
 
       class ToyMLP(nn.Module):
@@ -827,14 +914,13 @@ deliverables:
 
 
       if __name__ == '__main__':
-          torch.manual_seed(42)
-          source = ToyLinear()
-          victim = ToyMLP()
-          source.eval()
-          victim.eval()
-
-          x = torch.rand(128, 1, 28, 28)
-          y = torch.randint(0, 10, (128,))
+          # Source: ToyLinear; victim: ToyMLP. Both trained on the same synthetic task
+          # (different seeds and training draws); evaluated on images both classify correctly.
+          source = train_toy_model(seed=0, data_seed=0)
+          victim = train_toy_model(ToyMLP(), seed=1, data_seed=1)
+          x, y, (acc_s, acc_v) = demo_images_for([source, victim], n_eval=200)
+          print(f'Clean accuracy: source ToyLinear {acc_s:.3f}, victim ToyMLP {acc_v:.3f}; '
+                f'{len(x)} images both classify correctly')
           epsilons = [i / 255 for i in range(0, 33, 2)]
 
           source_rates, xfer_rates = sweep_transfer(source, victim, x, y, epsilons)
@@ -846,7 +932,6 @@ deliverables:
 
           avg_transfer = sum(xfer_rates[3:]) / max(len(xfer_rates[3:]), 1)
           print(f'\nAverage transfer rate (eps >= 6/255): {avg_transfer:.3f}')
-          print('Expected range for architecture-mismatched models: 0.15 -- 0.40')
           plot_transfer(epsilons, source_rates, xfer_rates)
   - heading: 'FGSM Detection Signal Analyser'
     id: deliverable_5
@@ -871,7 +956,7 @@ deliverables:
       import numpy as np
       import matplotlib.pyplot as plt
       from typing import List
-      from fgsm_attack import fgsm, ToyLinear
+      from fgsm_attack import fgsm, demo_setup
 
 
       def gaussian_squeeze(x: torch.Tensor, sigma: float = 1.0) -> torch.Tensor:
@@ -969,11 +1054,9 @@ deliverables:
 
 
       if __name__ == '__main__':
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(64, 1, 28, 28)
-          y = torch.randint(0, 10, (64,))
+          model, x, y, clean_acc = demo_setup(n_eval=200)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
           epsilons = [i / 255 for i in range(0, 33, 2)]
 
           sr, dr, rr = analyse_detection_vs_epsilon(model, x, y, epsilons, sigma=1.0)
@@ -982,8 +1065,15 @@ deliverables:
           # Also test sigma=0.5 (weaker squeezer)
           print('\nWeaker squeezer (sigma=0.5):')
           sr2, dr2, rr2 = analyse_detection_vs_epsilon(model, x, y, epsilons, sigma=0.5)
-          print('\nKey finding: squeezer disagreement tracks attack success at moderate epsilon.')
-          print('At low epsilon: attack succeeds but squeezer may miss (the hard detection case).')
+          print('\nThe eps=0 row is the false-positive rate: squeezing changes the prediction on clean images.')
+          x_adv8 = fgsm(model, x, y, epsilon=8 / 255)
+          with torch.no_grad():
+              fooled = model(x_adv8).argmax(dim=1) != y
+          for sigma, d in ((1.0, dr), (0.5, dr2)):
+              with torch.no_grad():
+                  caught = model(gaussian_squeeze(x_adv8[fooled], sigma)).argmax(dim=1) != model(x_adv8[fooled]).argmax(dim=1)
+              print(f'sigma={sigma}: at eps=8/255 squeezing changes the prediction on {caught.float().mean().item():.3f} '
+                    f'of the {int(fooled.sum())} successful adversarial examples; on clean images {d[0]:.3f}')
 common_mistakes:
   - subject: >
       Calling x.requires_grad_(True) on the original input tensor instead of cloning first, which
