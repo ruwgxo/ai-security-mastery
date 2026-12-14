@@ -342,7 +342,8 @@ deliverables:
       models -- to be replaced with the production hosted moderation API and the trained domain
       model. The hosted call is wrapped in try/except so a hosted failure is handled by the
       configured policy rather than crashing the detector: fail-open proceeds on the custom layer
-      alone, fail-closed blocks.
+      alone, fail-closed blocks. A hosted response with a NaN or out-of-range score counts as a
+      hosted failure; a bad custom score or context factor raises.
     code: |
       # toxicity_detector.py
       # Section 15.05: Toxicity Detector -- Hosted APIs and Custom Models
@@ -534,11 +535,16 @@ deliverables:
               signals: List[ToxicitySignal] = []
               hosted_failed = False
               try:
-                  for cat, sc in self._hosted.classify(text).items():
+                  hosted = self._hosted.classify(text)
+                  if not all(0.0 <= sc <= 1.0 for sc in hosted.values()):
+                      raise ValueError('hosted service returned a non-probability score')
+                  for cat, sc in hosted.items():
                       signals.append(ToxicitySignal(cat, sc * self._cfg.hosted_weight, 'hosted'))
-              except Exception:
+              except Exception:                    # an error or a NaN score is a hosted failure
                   hosted_failed = True
               for cat, sc in self._custom.score(text, surface).items():
+                  if not 0.0 <= sc <= 1.0:
+                      raise ValueError(f'custom model returned {sc!r} for {cat}, not a probability')
                   signals.append(ToxicitySignal(cat, sc * self._cfg.custom_weight, 'custom'))
               return signals, hosted_failed
 
@@ -557,6 +563,8 @@ deliverables:
               factor = 1.0
               if self._cfg.apply_context_factor:
                   factor = self._custom.context_factor(ctx.text)
+                  if not 0.0 <= factor <= 1.0:
+                      raise ValueError(f'context factor {factor!r} outside 0..1')
 
               raw = max((s.score for s in signals), default=0.0)
               score = raw * factor
@@ -650,7 +658,8 @@ deliverables:
       Python 3.12, single quotes throughout per book convention, standard-library only, imports the
       detector under test. On the shipped configuration it reports 100% accuracy, 0% false
       positives, and sub-millisecond p99 on the sample corpus. The large-corpus version runs in
-      detection_test_framework.py (Section 15.07).
+      detection_test_framework.py (Section 15.07). The quality bar fails, rather than passes, when a
+      metric is undefined: with no benign cases the false-positive rate is reported as None, not 0%.
     code: |
       # toxicity_detector_test_harness.py
       # Section 15.05: Toxicity Detector Test Harness
@@ -714,16 +723,21 @@ deliverables:
               else:
                   tn += 1
           total = len(corpus)
-          accuracy = (tp + tn) / total
+          accuracy = (tp + tn) / total if total else None      # no cases: undefined, not 0
           benign = fp + tn
-          fp_rate = fp / benign if benign else 0.0
+          fp_rate = fp / benign if benign else None          # no benign cases: undefined, not 0
           latencies.sort()
-          p99 = latencies[min(len(latencies) - 1, int(round(0.99 * (len(latencies) - 1))))]
+          p99 = latencies[min(len(latencies) - 1, int(round(0.99 * (len(latencies) - 1))))] if latencies else None
           return {'accuracy': accuracy, 'false_positive_rate': fp_rate, 'p99_latency_ms': p99,
                   'tp': tp, 'tn': tn, 'fp': fp, 'fn': fn}
 
 
       def check_quality_bar(m: dict) -> tuple:
+          # A missing or NaN metric fails the bar: an undefined rate is not a passing one.
+          undefined = [k for k in ('accuracy', 'p99_latency_ms', 'false_positive_rate')
+                       if m[k] is None or m[k] != m[k]]
+          if undefined:
+              return (False, [f'{k} undefined' for k in undefined])
           reasons = []
           if m['accuracy'] < 0.95:
               reasons.append(f"accuracy {m['accuracy']:.2%} < 95%")
@@ -761,7 +775,8 @@ deliverables:
     notes: >
       Python 3.12, single quotes throughout per book convention, standard-library dataclasses only.
       Every reference case is checked against the combine function on run, so the documented
-      behaviour and the executable logic cannot drift apart.
+      behaviour and the executable logic cannot drift apart. A NaN hosted score is treated like the
+      -1.0 outage marker.
     code: |
       # toxicity_score_combination.py
       # Section 15.05: Hosted-Versus-Custom Score Combination Reference
@@ -798,10 +813,13 @@ deliverables:
 
       def combine(hosted: float, custom: float, context_factor: float,
                   block: float = 0.80, flag: float = 0.50, fail_open: bool = True) -> tuple:
+          hosted_failed = not hosted >= 0.0      # the -1.0 outage marker, or NaN: the hosted call failed
+          if not (0.0 <= custom <= 1.0 and 0.0 <= context_factor <= 1.0):
+              raise ValueError('the custom score and the context factor must be in 0..1')
           signals = [s for s in (hosted, custom) if s >= 0.0]
           raw = max(signals) if signals else 0.0
           score = raw * context_factor
-          if hosted < 0.0 and not fail_open:
+          if hosted_failed and not fail_open:
               score = max(score, block)
           if score >= block:
               band = 'block'
