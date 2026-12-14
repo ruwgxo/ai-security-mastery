@@ -783,6 +783,7 @@ def main(a, b):
 # Section 4.2, Article 15, a model card) is skipped. Topic findings are heuristic: each one is read, and one judged correct as written is listed in
 # REVIEWED (file, ref, descriptor) so the sweep reports only unreviewed findings; a hard error judged correct
 # as written (a proposed future chapter) is listed there with its error text in place of the descriptor.
+# The short form a code string or table cell uses ("Ch6 S6.17", "S6.2-S6.5", "(S12.04)") is read as the long form.
 REF_WORD = re.compile(r'\b(Chapters?|Sections?|CHAPTER|SECTION|chapters?|sections?)[ \t\n]+'
                       r'(\d{1,2}(?:[._]\d{1,2})*(?:(?:[ \t]*(?:,|-|–|\bto\b|\band\b|\bor\b|&|\bthrough\b)[ \t]*)'
                       r'\d{1,2}(?:[._]\d{1,2})*(?![\w%]))*)(?![\w%]|\.\d)')
@@ -817,6 +818,9 @@ def _strings(n, path=''):
 PREVIEW = re.compile(r'\bChapter (\d+)\b.*\b(?:Preview|Structure)\b|\b(?:Preview|Structure)\b.*\bChapter (\d+)\b')
 EXTERNAL = re.compile(r'(?:\bEO \d+|\bOrder \d+|\bAct\b[^.]{0,25}|\bChapter [IVXLC]+,?|\bArticle \d+|\bmodel card|\bcard'
                       r'|\breport|\bpaper|\bRFC \d+|\bSP 800-\d+)\s*$', re.I)
+
+SHORT_PAIR = re.compile(r'\bCh(\d{1,2})[ \t]+(?=S\d{1,2}\.\d)')
+SHORT = re.compile(r'(?<![\w.$/-])S(\d{1,2}\.\d{1,2})(?:(\s*[-\u2013]\s*)S(\d{1,2}\.\d{1,2}))?(?![\w%]|\.\d)')
 
 def _ref_strings(n, path='', ctx=None, sib=None):
     """Every string with its path, the chapter a preview block names (a bare "Section M" inside a
@@ -897,6 +901,8 @@ def refs(book, reviewed_path=None):
         for path, text, pctx, sib in _ref_strings(yaml.safe_load(open(f))):
             if re.fullmatch(r'Sections \d{1,2}(?: \d{1,2})+', text.strip()):     # a label "Sections 03 05" is a range
                 text = text.strip().replace(' ', '-').replace('Sections-', 'Sections ')
+            text = SHORT_PAIR.sub(r'Chapter \1 S', text)      # the short form "Ch6 S6.17" and "(S12.04)"
+            text = SHORT.sub(lambda s: 'Section ' + s.group(1) + (s.group(2) + s.group(3) if s.group(3) else ''), text)
             ms = list(REF_WORD.finditer(text))
             for i, m in enumerate(ms):
                 word, nums = m.group(1).lower(), REF_NUM.findall(m.group(2))
