@@ -1,5 +1,7 @@
 """Independent check of a migrated section against its v1 source. Shares no code with convert.py.
-Usage: check.py V1.yaml V2.yaml  -> prints a JSON verdict."""
+Usage: check.py V1.yaml V2.yaml  -> prints a JSON verdict.
+       check.py --refs BOOK_DIR [REVIEWED.yaml]  -> the book-wide reference sweep (see refs() below);
+       exits 1 while any error or unreviewed topic finding remains."""
 import sys, re, json, yaml, difflib
 
 ORDER = ['title','updated','version','authors','tags','section_info','lead','overview','learning_objectives',
@@ -764,6 +766,216 @@ def main(a, b):
                    and res.get('key_terms_rejoin', 'match') == 'match' and res['takeaway_numbering'] == 'ok'
                    and res.get('part_code_langs', 'match') == 'match')
     return res
+
+# ---- Book-wide reference sweep: check.py --refs BOOK_DIR [REVIEWED.yaml] ----
+# Finds every "Chapter N", "Section N.M" (also N_M, 0N_0M, lists and ranges, "Chapter N.M", "Chapter N Section
+# N.M" and a bare "Section M" read in the file's own chapter) in every string of every section, chapter index
+# and the book index, and resolves it against the real chapters and section titles. Hard errors: a target that
+# does not exist, a "Chapter N Section M.K" whose chapters differ, an OWASP LLMnn written within 40 characters
+# after a reference to a section whose title gives an LLM range that excludes it. Topic checks, for a reference with a
+# descriptor ("Section N.M: topic", "Section N.M (topic)", "Section N.M -- topic", "topic (Section N.M)"):
+# not_covered - the descriptor's content words, weighted by rarity across the book's sections (idf), are
+# under 60% present anywhere in the target section; better_match - another section's title, tags and headings
+# carry the descriptor clearly better (weighted score at least 0.67 and 0.5 above the target's); title_match -
+# another section's title holds every word of the descriptor and the target's title under half of them.
+# A bare "Section M" inside a "Chapter K Preview/Structure" block is read in chapter K; a reference written as
+# a fields label takes the value beside it as its descriptor; "Section N" of another document (EO 14110
+# Section 4.2, Article 15, a model card) is skipped. Topic findings are heuristic: each one is read, and one judged correct as written is listed in
+# REVIEWED (file, ref, descriptor) so the sweep reports only unreviewed findings; a hard error judged correct
+# as written (a proposed future chapter) is listed there with its error text in place of the descriptor.
+REF_WORD = re.compile(r'\b(Chapters?|Sections?|CHAPTER|SECTION|chapters?|sections?)[ \t\n]+'
+                      r'(\d{1,2}(?:[._]\d{1,2})*(?:(?:[ \t]*(?:,|-|–|\bto\b|\band\b|\bor\b|&|\bthrough\b)[ \t]*)'
+                      r'\d{1,2}(?:[._]\d{1,2})*(?![\w%]))*)(?![\w%]|\.\d)')
+REF_NUM = re.compile(r'\d{1,2}(?:[._]\d{1,2})*')
+REF_STOP = STOP | {'is','are','be','this','that','these','those','with','from','by','as','its','it','into','used','use',
+                   'uses','using','see','section','sections','chapter','chapters','covers','covered','built','builds',
+                   'build','introduced','introduces','foundation','foundations','concept','concepts','basics','fundamentals',
+                   'throughout','how','what','why','which','where','when','here','there','your','you','we','our','all','each',
+                   'every','both','one','two','three','first','second','also','not','no','than','then','more','most','w.r.t',
+                   'wrt','i.e','e.g','etc','part','previous','next','earlier','later','above','below','same','new','deliverable',
+                   'deliverables','demo','prerequisite','prerequisites','required','review','context','background','understanding'}
+
+def _ref_words(t):
+    return [w for w in re.findall(r"[a-z0-9][a-z0-9+&'-]*", t.lower().replace('’', "'"))
+            if w not in REF_STOP and not w.isdigit() and len(w) > 1]
+
+def _vocab(words):
+    """A word set plus the five-letter stems of its longer words."""
+    return set(words) | {'~' + w[:5] for w in words if len(w) >= 5}
+
+def _ref_has(word, vocab):
+    w = word.strip("'-").removesuffix("'s")
+    return w in vocab or (len(w) >= 5 and '~' + w[:5] in vocab)
+
+def _strings(n, path=''):
+    if isinstance(n, dict):
+        for k, v in n.items(): yield from _strings(v, f'{path}/{k}')
+    elif isinstance(n, list):
+        for i, v in enumerate(n): yield from _strings(v, f'{path}/{i}')
+    elif isinstance(n, str): yield path, n
+
+PREVIEW = re.compile(r'\bChapter (\d+)\b.*\b(?:Preview|Structure)\b|\b(?:Preview|Structure)\b.*\bChapter (\d+)\b')
+EXTERNAL = re.compile(r'(?:\bEO \d+|\bOrder \d+|\bAct\b[^.]{0,25}|\bChapter [IVXLC]+,?|\bArticle \d+|\bmodel card|\bcard'
+                      r'|\breport|\bpaper|\bRFC \d+|\bSP 800-\d+)\s*$', re.I)
+
+def _ref_strings(n, path='', ctx=None, sib=None):
+    """Every string with its path, the chapter a preview block names (a bare "Section M" inside a
+    "Chapter K Preview" or "Chapter K Structure" block is a section of chapter K), and, for a fields
+    label, the value beside it (a label that is only a reference names its topic in the value)."""
+    if isinstance(n, dict):
+        for k in ('heading', 'subject'):
+            mm = isinstance(n.get(k), str) and PREVIEW.search(n[k])
+            if mm: ctx = int(mm.group(1) or mm.group(2))
+        for k, v in n.items():
+            yield from _ref_strings(v, f'{path}/{k}', ctx, n.get('value') if k == 'label' and isinstance(n.get('value'), str) else None)
+    elif isinstance(n, list):
+        for i, v in enumerate(n): yield from _ref_strings(v, f'{path}/{i}', ctx)
+    elif isinstance(n, str): yield path, n, ctx, sib
+
+def _headings(n, out):
+    if isinstance(n, dict):
+        for k, v in n.items():
+            if k in ('heading', 'title', 'subject', 'label') and isinstance(v, str): out.append(v)
+            elif k != 'text': _headings(v, out)
+    elif isinstance(n, list): [_headings(x, out) for x in n]
+    return out
+
+def _descriptor(text, s, e):
+    """The topic a single-target reference names, as written next to it: "Section N.M: topic", "Section N.M
+    (topic)", "Section N.M -- topic" or "topic (Section N.M)". A topic written as several parts joined by
+    " -- " is returned as its parts, each checked on its own. Anything else names no topic."""
+    after = text[e:e + 240]
+    m = re.match(r':[ \t]+([^()\[\]\n]+)', after) or re.match(r'[ \t]+(?:--|\u2014|\u2013|-)[ \t]+([^()\[\]\n]+)', after)
+    if m:
+        d = re.split(r'(?<=[a-z0-9])[.;]\s|[.;]$|\s\(|\'', m.group(1))[0]
+    elif re.match(r'[ \t]*\(([^()\n]{3,90})\)', after):
+        d = re.match(r'[ \t]*\(([^()\n]{3,90})\)', after).group(1)
+    elif text[s - 1:s] == '(' and text[e:e + 1] == ')':
+        d = re.split(r'[.;:()\[\]\n,]|\s--\s|\s\u2014\s', text[max(0, s - 120):s - 1])[-1]
+        d = ' '.join(d.split()[-8:])
+    else:
+        return []
+    parts = [p.strip(" '\"") for p in re.split(r'\s--\s|\s\u2014\s|\s\u2013\s|\s-\s', d)]
+    return [p for p in parts if p and p.lower() not in ('ai security mastery', 'this section', 'this chapter')
+            and not re.fullmatch(r'\w{1,4}', p)]
+
+def refs(book, reviewed_path=None):
+    import glob, os
+    secs, chaps = {}, {}
+    for f in sorted(glob.glob(os.path.join(book, 'section_*.yaml'))):
+        c, s = map(int, re.match(r'section_(\d+)_(\d+)', os.path.basename(f)).groups())
+        d = yaml.safe_load(open(f))
+        heads = _headings({k: v for k, v in d.items() if k not in ('title', 'tags')}, [])
+        secs[(c, s)] = {'file': os.path.basename(f), 'title': d['title'],
+                        'tvocab': _vocab(_ref_words(re.sub(r'^Section \d+\.\d+:\s*', '', d['title']).replace('-', ' '))),
+                        'head': _vocab(_ref_words(' '.join([d['title']] + list(d.get('tags') or []) + heads).replace('-', ' '))),
+                        'all': _vocab(_ref_words(' '.join(t for _, t in _strings(d)).replace('-', ' ')))}
+        secs[(c, s)]['all'] |= secs[(c, s)]['head']
+    for f in sorted(glob.glob(os.path.join(book, 'chapter_*_index.yaml'))):
+        c = int(re.search(r'chapter_(\d+)', f).group(1))
+        chaps[c] = re.sub(r'^Chapter \d+:\s*|\s*- Index$', '', yaml.safe_load(open(f))['title'])
+    import math
+    df = {}
+    for v in secs.values():
+        for w in v['all']: df[w] = df.get(w, 0) + 1
+    N = len(secs)
+    def idf(w):     # rarer words name a topic; book-wide words (data, model, attack) say little
+        w = w.strip("'-").removesuffix("'s")
+        return math.log(N / max(1, df.get(w) or (len(w) >= 5 and df.get('~' + w[:5])) or 1))
+    def score(words, vocab):
+        tot = sum(idf(w) for w in words)
+        return sum(idf(w) for w in words if _ref_has(w, vocab)) / tot if tot else 1.0
+    reviewed = set()
+    if reviewed_path and os.path.exists(reviewed_path):
+        for r in yaml.safe_load(open(reviewed_path)) or []: reviewed.add((r['file'], r['ref'], r.get('descriptor', r.get('error'))))
+    found, errors, topics = [], [], []
+    files = sorted(glob.glob(os.path.join(book, 'section_*.yaml')) + glob.glob(os.path.join(book, 'chapter_*_index.yaml'))
+                   + glob.glob(os.path.join(book, 'ai_security_mastery_book_index.yaml')))
+    for f in files:
+        name = os.path.basename(f)
+        mc = re.match(r'(?:section|chapter)_(\d+)', name); own = int(mc.group(1)) if mc else None
+        for path, text, pctx, sib in _ref_strings(yaml.safe_load(open(f))):
+            if re.fullmatch(r'Sections \d{1,2}(?: \d{1,2})+', text.strip()):     # a label "Sections 03 05" is a range
+                text = text.strip().replace(' ', '-').replace('Sections-', 'Sections ')
+            ms = list(REF_WORD.finditer(text))
+            for i, m in enumerate(ms):
+                word, nums = m.group(1).lower(), REF_NUM.findall(m.group(2))
+                if EXTERNAL.search(text[max(0, m.start() - 30):m.start()]): continue     # a section of another document
+                ctx = text[max(0, m.start() - 60):m.end() + 80].replace('\n', ' ')
+                rec = {'file': name, 'path': path, 'ref': m.group(0).strip(), 'context': ctx}
+                pair_ch = None     # "Chapter N Section N.M": the chapter word before a section reference
+                if word.startswith('section') and i and ms[i - 1].group(1).lower() == 'chapter' \
+                        and re.fullmatch(r',?[ \t\n]*', text[ms[i - 1].end():m.start()]):
+                    pair_ch = int(REF_NUM.findall(ms[i - 1].group(2))[0])
+                if word.startswith('chapter') and i + 1 < len(ms) and ms[i + 1].group(1).lower().startswith('section') \
+                        and re.fullmatch(r',?[ \t\n]*', text[m.end():ms[i + 1].start()]) and len(nums) == 1:
+                    continue      # checked with the section that follows
+                sep = re.split(r'\d{1,2}(?:[._]\d{1,2})*', m.group(2))[1:-1]
+                targets = []
+                for j, n in enumerate(nums):
+                    p = [int(x) for x in re.split(r'[._]', n)]
+                    if word.startswith('chapter') and len(p) == 1: targets.append(('chapter', p[0]))
+                    elif len(p) >= 2: targets.append(('section', p[0], p[1]))
+                    elif pair_ch or pctx or own: targets.append(('section', pair_ch or pctx or own, p[0]))
+                    else: targets.append(('bare', p[0]))
+                for j, s in enumerate(sep):
+                    if re.search(r'-|–|to|through', s) and targets[j][0] == targets[j + 1][0] == 'section' \
+                            and targets[j][1] == targets[j + 1][1] and targets[j][2] < targets[j + 1][2]:
+                        targets += [('section', targets[j][1], k) for k in range(targets[j][2] + 1, targets[j + 1][2])]
+                rec['targets'] = [list(t) for t in targets]
+                found.append(rec)
+                for t in targets:
+                    if t[0] == 'chapter' and t[1] not in chaps: errors.append(dict(rec, error=f'no chapter {t[1]}'))
+                    if t[0] == 'section' and (t[1], t[2]) not in secs:
+                        errors.append(dict(rec, error=f'no section {t[1]}.{t[2]}'))
+                    if t[0] == 'bare' and not any((c, t[1]) in secs for c in chaps):
+                        errors.append(dict(rec, error=f'no chapter has a section {t[1]}'))
+                if pair_ch and targets and targets[0][0] == 'section' and len(re.split(r'[._]', nums[0])) >= 2 \
+                        and targets[0][1] != pair_ch:
+                    errors.append(dict(rec, error=f'Chapter {pair_ch} paired with section {targets[0][1]}.{targets[0][2]}'))
+                if not targets or any(t[0] != 'section' or (t[1], t[2]) not in secs for t in targets): continue
+                if len(targets) == 1:     # an OWASP id written with the reference must be one its target covers
+                    rng = re.search(r'LLM(\d\d)\s*[\u2013-]\s*LLM(\d\d)', secs[(targets[0][1], targets[0][2])]['title'])
+                    near = re.match(r'[^.;()\n]{0,40}?\bLLM(\d\d)\b(?!\s*[\u2013-]\s*LLM)', text[m.end():m.end() + 60])
+                    if rng and near and not int(rng.group(1)) <= int(near.group(1)) <= int(rng.group(2)):
+                        errors.append(dict(rec, error=f'LLM{near.group(1)} is outside {targets[0][1]}.{targets[0][2]} '
+                                                      f'(LLM{rng.group(1)}-LLM{rng.group(2)})'))
+                t = targets[0]
+                tg = secs[(t[1], t[2])]
+                if len(targets) > 1:     # a list or range: its topic is checked against the sections together
+                    tg = {'title': ' + '.join(secs[(x[1], x[2])]['title'] for x in targets),
+                          'all': set().union(*(secs[(x[1], x[2])]['all'] for x in targets)),
+                          'head': set().union(*(secs[(x[1], x[2])]['head'] for x in targets)),
+                          'tvocab': set().union(*(secs[(x[1], x[2])]['tvocab'] for x in targets))}
+                whole = len(ms) == 1 and text.strip() == m.group(0).strip() and sib
+                for d in ([sib] if whole else _descriptor(text, m.start() if not pair_ch else ms[i - 1].start(), m.end())):
+                    words = _ref_words(d.replace('-', ' '))
+                    if not words: continue
+                    cover, head = score(words, tg['all']), score(words, tg['head'])
+                    own_t = {(x[1], x[2]) for x in targets}
+                    best = max(((score(words, v['head']), k) for k, v in secs.items() if k not in own_t), default=(0, None))
+                    finding = None
+                    if cover < 0.6: finding = 'not_covered'
+                    elif len(targets) == 1 and best[0] >= 0.67 and best[0] >= head + 0.5: finding = 'better_match'
+                    elif len(words) >= 2 and score(words, tg['tvocab']) < 0.5 and any(
+                            score(words, v['tvocab']) >= 0.99 for k, v in secs.items() if k not in own_t):
+                        finding = 'title_match'
+                    if finding:
+                        topics.append(dict(rec, descriptor=d, finding=finding,
+                                           target=', '.join(f'{x[1]}.{x[2]}' for x in targets) + ' ' + tg['title'],
+                                           cover=round(cover, 2), head=round(head, 2),
+                                           best=f'{best[1][0]}.{best[1][1]} {secs[best[1]]["title"]}' if best[1] else None,
+                                           reviewed=(name, rec['ref'], d) in reviewed))
+    for e in errors: e['reviewed'] = (e['file'], e['ref'], e['error']) in reviewed
+    open_topics = [x for x in topics if not x['reviewed']]
+    open_errors = [e for e in errors if not e['reviewed']]
+    return {'files': len(files), 'references': len(found), 'targets': sum(len(r['targets']) for r in found),
+            'errors': open_errors, 'errors_reviewed': len(errors) - len(open_errors), 'topic_findings': len(topics),
+            'reviewed': len(topics) - len(open_topics), 'unreviewed': open_topics, 'PASS': not open_errors and not open_topics}
+
+if __name__ == '__main__' and sys.argv[1:2] == ['--refs']:
+    r = refs(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
+    print(json.dumps(r, indent=1, ensure_ascii=False)); sys.exit(0 if r['PASS'] else 1)
 
 if __name__ == '__main__':
     print(json.dumps(main(sys.argv[1], sys.argv[2]), indent=1, ensure_ascii=False))
