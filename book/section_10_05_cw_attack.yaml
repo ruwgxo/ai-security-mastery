@@ -203,7 +203,13 @@ prose_content:
           examples the ensemble can detect. Test with kappa=20 to find the high-confidence
           adversarial examples the consistency checker is least effective against. The gap between
           kappa=0 and kappa=20 detection rates is the consistency checker's useful operating range
-          -- the kappa range where it contributes marginal detection benefit.
+          -- the kappa range where it contributes marginal detection benefit. On the chapter's demo
+          task (ToyLinear trained on synthetic images, Section 10.3) the range is short:
+          cw_confidence_sweep.py measures consistency-check detection of 15.6% at kappa=0 and 0%
+          from kappa=2, where the examples already sit 1.79 logits past the boundary. With its
+          budget (4 binary search steps of 100 Adam steps) the attack stops at a margin of 4.23 from
+          kappa=10 on, so the kappa=10 to 50 rows are the same examples; reaching a larger margin
+          takes more steps.
   - heading: 'Binary Search on the Regularisation Constant c'
     id: part_5
     blocks:
@@ -257,7 +263,11 @@ prose_content:
           the global maximum within a tiny epsilon ball, while C&W finds the closest adversarial
           example in the full input space. C&W is the right attack for evaluating proposed defences,
           for finding the minimum-norm adversarial examples as benchmarks, and for adaptive attacks
-          that must thread through a known defence.
+          that must thread through a known defence. On the demo task, cw_vs_pgd_quality_benchmark.py
+          shows the difference: C&W at kappa=0 fools all 32 test images with a mean L2 perturbation
+          of 1.10, while L-infinity PGD needs epsilon=24/255 (mean L2 2.35) to fool them all. The
+          shrink-from-L2 L0 variant (cw_l0_variant.py) keeps every example adversarial while cutting
+          the mean number of changed pixels from 512 to 377 of 784.
       - type: prose
         text: >
           The two attacks complement each other in production evaluation. PGD with k=40 and R=5 is
@@ -299,7 +309,12 @@ prose_content:
           C&W), and the adversarial classifier (adaptive C&W with detector in objective) requires
           satisfying all three constraints simultaneously, which typically requires substantially
           larger perturbation than any single-primitive evasion. The defence_evaluator_cw.py
-          deliverable implements each adaptive variant.
+          deliverable implements the squeezer variant, and cw_confidence_sweep.py the kappa sweep
+          against the consistency check. On the demo task, C&W examples crafted without knowledge of
+          a sigma=1 Gaussian squeezer still fool the model after squeezing 9.4% of the time; the
+          adaptive version, which optimises through the squeezer, 46.9%. Without a defence both
+          reach 75.0%: the evaluator's budget (3 binary search steps) leaves a quarter of the images
+          unbroken.
 reference_materials:
   - heading: 'C&W L2 Algorithm: Annotated Step Breakdown'
     id: table_1
@@ -529,18 +544,16 @@ deliverables:
 
       def demo():
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(8, 1, 28, 28)
-          y = torch.randint(0, 10, (8,))
+          model, x, y, clean_acc = demo_setup(n_eval=32)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
 
-          print('C&W L2 demo on ToyLinear (synthetic data)')
+          print('C&W L2 demo on ToyLinear (synthetic demo task)')
           print(f'{"kappa":<8} {"success":<10} {"mean_L2":<12}')
           print('-' * 32)
           for kappa in [0.0, 5.0, 20.0]:
@@ -664,22 +677,20 @@ deliverables:
           print(f'  C&W L0: success={rate_l0:.3f}, L0={l0_norm(x_adv_l0, x):.1f} features, '
                 f'L2={l2_norm(x_adv_l0, x):.4f}')
           print()
-          print('  L0 norm: fraction of features that changed.')
+          print(f'  L0 norm: mean number of the {x[0].numel()} input features that changed.')
           print('  Relevance: malware byte modification, fraud feature perturbation.')
 
 
       if __name__ == '__main__':
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               raise SystemExit
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(4, 1, 28, 28)
-          y = torch.randint(0, 10, (4,))
+          model, x, y, clean_acc = demo_setup(n_eval=16)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
           compare_l0_l2_sparsity(model, x, y, kappa=0.0)
   - heading: 'C&W vs PGD Quality Benchmark'
     id: deliverable_3
@@ -738,8 +749,14 @@ deliverables:
               print(f'{name:<22} {r["pgd_rate"]:<16.3f} {r["pgd_l2"]:<14.4f}')
           print(f'{"C&W L2 (kappa=0)":<22} {cw_rate:<16.3f} {cw_l2_val:<14.4f}')
           print()
-          print('C&W finds minimum-norm adversarial examples regardless of epsilon.')
-          print('At matched success rate, C&W L2 norm <= PGD L2 norm.')
+          matched = [r for r in results if r['pgd_rate'] >= cw_rate]
+          if matched:
+              r = matched[0]
+              print(f'Smallest PGD budget at or above C&W success ({cw_rate:.3f}): eps={r["epsilon"] * 255:.0f}/255, '
+                    f'mean L2 {r["pgd_l2"]:.4f} against C&W {cw_l2_val:.4f} '
+                    f'({r["pgd_l2"] / cw_l2_val:.1f}x)')
+          else:
+              print(f'No PGD budget in the sweep reached the C&W success rate ({cw_rate:.3f}).')
 
 
       def plot_benchmark(results, cw_rate, cw_l2_val, save_path='cw_vs_pgd_quality.png'):
@@ -778,16 +795,14 @@ deliverables:
 
       if __name__ == '__main__':
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               raise SystemExit
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(16, 1, 28, 28)
-          y = torch.randint(0, 10, (16,))
+          model, x, y, clean_acc = demo_setup(n_eval=32)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
 
           epsilons = [i / 255 for i in [4, 8, 12, 16, 24, 32]]
           results, cw_rate, cw_l2_val, _ = benchmark(model, x, y, epsilons)
@@ -912,7 +927,7 @@ deliverables:
           print(f'  Non-adaptive C&W bypass rate: {std_bypass:.3f}')
           print(f'  Adaptive C&W bypass rate:     {adp_bypass:.3f}')
           adv_gap = adp_bypass - std_bypass
-          print(f'  Adaptive advantage:           +{adv_gap:.3f}')
+          print(f'  Adaptive advantage:           {adv_gap:+.3f}')
           if adv_gap > 0.1:
               print('  FLAG: adaptive attack substantially outperforms non-adaptive.')
               print('  Defence appears to defend against non-adaptive attacks only.')
@@ -920,16 +935,14 @@ deliverables:
 
       if __name__ == '__main__':
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               raise SystemExit
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(8, 1, 28, 28)
-          y = torch.randint(0, 10, (8,))
+          model, x, y, clean_acc = demo_setup(n_eval=32)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
 
           # Evaluate feature squeezing as defence
           import functools
@@ -1006,8 +1019,8 @@ deliverables:
           n_binary: int = 4,
           n_steps: int = 100,
       ) -> None:
-          print(f'{"kappa":<8} {"success":<10} {"mean_L2":<12} {"cc_detect":<12} {"notes"}')
-          print('-' * 62)
+          print(f'{"kappa":<8} {"success":<10} {"mean_L2":<12} {"margin":<10} {"cc_detect":<12} {"notes"}')
+          print('-' * 72)
           success_list, l2_list, cc_list = [], [], []
 
           for kappa in kappas:
@@ -1016,8 +1029,13 @@ deliverables:
               rate = attack_success_rate(model, x_adv, y)
               l2 = mean_l2_norm(x_adv, x)
               cc = consistency_check_detection_rate(model, x_adv, y)
+              with torch.no_grad():
+                  logits = model(x_adv)
+                  z_true = logits.gather(1, y.view(-1, 1)).squeeze(1)
+                  z_other = logits.scatter(1, y.view(-1, 1), float('-inf')).max(dim=1).values
+                  margin = (z_other - z_true).mean().item()   # mean logit margin reached (kappa asks for >= kappa)
               note = 'min-norm' if kappa == 0.0 else ('high-conf' if kappa >= 20 else '')
-              print(f'{kappa:<8.1f} {rate:<10.3f} {l2:<12.4f} {cc:<12.3f} {note}')
+              print(f'{kappa:<8.1f} {rate:<10.3f} {l2:<12.4f} {margin:<10.2f} {cc:<12.3f} {note}')
               success_list.append(rate)
               l2_list.append(l2)
               cc_list.append(cc)
@@ -1060,21 +1078,19 @@ deliverables:
 
       if __name__ == '__main__':
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               raise SystemExit
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(8, 1, 28, 28)
-          y = torch.randint(0, 10, (8,))
+          model, x, y, clean_acc = demo_setup(n_eval=32)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
 
           kappas = [0.0, 2.0, 5.0, 10.0, 20.0, 35.0, 50.0]
           print('C&W Kappa Sweep: Perturbation Size vs Consistency Check Detection')
           print('=' * 62)
-          sr, l2, cc = kappa_sweep(model, x, y, kappas, n_binary=3, n_steps=80)
+          sr, l2, cc = kappa_sweep(model, x, y, kappas, n_binary=4, n_steps=100)
           plot_kappa_sweep(kappas, sr, l2, cc)
 common_mistakes:
   - subject: >

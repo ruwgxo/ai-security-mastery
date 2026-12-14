@@ -213,6 +213,15 @@ prose_content:
         text: >
           PASS: no track fired above its threshold. Request is served normally with standard
           telemetry.
+      - type: prose
+        text: >
+          On the chapter's demo task the tiers separate the two populations without isolating them.
+          gateway_track7.py, with a block threshold of 0.55 and a flag threshold of 0.30, blocks 23
+          and flags 42 of the 70 FGSM examples at epsilon=8/255 that fool the model, and monitors 3
+          and passes 2; of 200 held-out natural images it passes 125, monitors 67 and flags 8.
+          seven_track_gateway_ensemble.py runs Tracks 1-6 as stubs and Track 7 without a trained
+          detector, so it shows the policy mechanics rather than a detection result: it passes 13 of
+          67 successful FGSM examples and 195 of 200 natural images.
   - heading: 'AML.T0043/T0015 Sigma Rule: Completing the Chapter 5 Stubs'
     id: part_5
     blocks:
@@ -315,11 +324,14 @@ prose_content:
         text: >
           However, the adaptive adversary advantage is not zero. An adversary who can craft examples
           against the full three-primitive ensemble (using Section 10.5 adaptive C&W adapted to
-          include all three detection objectives) can achieve 50-60% of the non-adaptive attack
-          success rate against the ensemble. The track7_adaptive_adversary_test.py deliverable
-          measures this gap for the specific deployed configuration. If the gap exceeds 30
-          percentage points (non-adaptive detection 85%, adaptive detection <55%), the ensemble
-          configuration should be revisited: add a fourth primitive or change squeezer parameters.
+          include all three detection objectives) keeps part of the non-adaptive attack success rate
+          against the ensemble. The track7_adaptive_adversary_test.py deliverable measures this gap
+          for the specific deployed configuration. If the gap exceeds 30 percentage points, the
+          ensemble configuration should be revisited: add a fourth primitive or change squeezer
+          parameters. On the demo task the test adapts C&W to the squeezer alone and already crosses
+          that line: the ensemble flags 50.0% of the successful non-adaptive FGSM examples and 17.4%
+          of the successful adaptive C&W examples, a gap of 32.6 points, and the share of inputs
+          that fool the model unflagged rises from 17.2% to 29.7%.
       - type: prose
         text: >
           False positive management is the operational challenge that determines whether Track 7
@@ -329,7 +341,11 @@ prose_content:
           If the false positive rate on these inputs exceeds 5%, operators will disable Track 7
           under load, not because it fails to detect adversarial examples but because the alert
           volume is unmanageable. Threshold calibration on production-representative hard examples
-          (not just easy benchmark images) is the preventive measure.
+          (not just easy benchmark images) is the preventive measure. The demo task shows the
+          failure: track7_calibration_harness.py calibrates the ensemble threshold on
+          in-distribution images (6.2% of new ones are then flagged) and flags every input in five
+          synthetic edge-case categories (uniform noise, low contrast, high noise, near-black,
+          near-white) and 40.6% of bimodal images.
 reference_materials:
   - heading: 'Track 7 Two-Stage Architecture Summary'
     id: table_1
@@ -540,21 +556,24 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm
+              from fgsm_attack import fgsm, demo_setup
               from adversarial_detector_classifier import train_adversarial_detector
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
+          model, x_all, y_all, clean_acc = demo_setup(n_eval=400)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          # Detector trained on 200 images; the gateway sees 200 others
+          x_train, y_train, x_nat, y = x_all[:200], y_all[:200], x_all[200:], y_all[200:]
           torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_nat = torch.rand(8, 1, 28, 28)
-          y = torch.randint(0, 10, (8,))
           eps = 8.0 / 255.0
           x_adv = fgsm(model, x_nat, y, epsilon=eps)
+          with torch.no_grad():
+              x_adv = x_adv[model(x_adv).argmax(1) != y]   # successful examples only
+          print(f'FGSM eps=8/255 fools the model on {len(x_adv)} of {len(x_nat)} held-out images')
 
-          detector = train_adversarial_detector(model, x_nat, y, n_epochs=15)
+          detector = train_adversarial_detector(model, x_train, y_train)
           cfg = Track7Config(block_threshold=0.55, flag_threshold=0.30,
                              consistency_subsample_rate=1.0)
           gw = Track7Gateway(model, cfg=cfg, adversarial_detector=detector)
@@ -562,7 +581,7 @@ deliverables:
           print('Track 7 Gateway: Natural vs Adversarial')
           print(f'{"Input":<12} {"sq_score":<12} {"cc_score":<12} {"det_score":<10} {"combined":<10} {"actions"}')
           print('-' * 72)
-          for label, x_test in [('Natural', x_nat[:4]), ('FGSM', x_adv[:4])]:
+          for label, x_test in [('Natural', x_nat), ('FGSM', x_adv)]:
               result = gw.process(x_test)
               sq = result['squeezer_score'].mean().item()
               cc = result['consistency_score'].mean().item()
@@ -658,23 +677,25 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm
+              from fgsm_attack import fgsm, demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(4, 1, 28, 28)
-          y = torch.randint(0, 10, (4,))
+          model, x, y, clean_acc = demo_setup(n_eval=200)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
           x_adv = fgsm(model, x, y, epsilon=8.0 / 255.0)
+          with torch.no_grad():
+              x_adv = x_adv[model(x_adv).argmax(1) != y]   # successful examples only
+          print(f'{len(x)} natural images; {len(x_adv)} successful FGSM eps=8/255 examples')
 
           filt = AdversarialFilter(model, FilterConfig(block_threshold=0.20, flag_threshold=0.10))
+          # The filter decides per request (batch of one), as in production
+          from collections import Counter
           for label, x_test in [('Natural', x), ('FGSM', x_adv)]:
-              logits, result = filt(x_test)
-              blocked = logits is None
-              print(f'{label}: decision={result["decision"]}, sq_score={result["squeezer_score_mean"]:.4f}, blocked={blocked}')
+              decisions = Counter(filt(x_test[i:i + 1])[1]['decision'] for i in range(len(x_test)))
+              print(f'{label:<8} ' + ', '.join(f'{d}={decisions[d] / len(x_test):.3f}'
+                                               for d in ('passed', 'flagged', 'blocked')))
 
 
       if __name__ == '__main__':
@@ -784,23 +805,27 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm
+              from fgsm_attack import fgsm, demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_nat = torch.rand(2, 1, 28, 28)
-          y = torch.randint(0, 10, (2,))
+          model, x_nat, y, clean_acc = demo_setup(n_eval=200)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
           x_adv = fgsm(model, x_nat, y, epsilon=8.0 / 255.0)
+          with torch.no_grad():
+              x_adv = x_adv[model(x_adv).argmax(1) != y]   # successful examples only
 
           gw = SevenTrackGateway(model)
+          # One request per image; final action = most severe across the seven tracks
+          from collections import Counter
           for label, x_test in [('Natural', x_nat), ('FGSM', x_adv)]:
-              result = gw.process(x_test)
-              print(f'{label}: final_action={result["final_action"]}, '
-                    f'track7_combined={result["track_7"]["combined_score"].mean().item():.4f}')
+              results = [gw.process(x_test[i:i + 1]) for i in range(len(x_test))]
+              actions = Counter(r['final_action'] for r in results)
+              comb = sum(r['track_7']['combined_score'].item() for r in results) / len(results)
+              print(f'{label:<8} n={len(x_test):<4} final actions: '
+                    + ', '.join(f'{a}={actions[a]}' for a in ('pass', 'monitor', 'flag', 'block'))
+                    + f'; mean track7_combined={comb:.4f}')
           gw.shutdown()
 
 
@@ -880,15 +905,13 @@ deliverables:
 
       if __name__ == '__main__':
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               raise SystemExit
 
+          model, x_single, _, _ = demo_setup(n_eval=1)
           torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_single = torch.rand(1, 1, 28, 28)
           benchmark_across_configs(model, x_single)
   - heading: 'AML.T0043/T0015 Sigma Rule Generator'
     id: deliverable_5
@@ -1214,21 +1237,31 @@ deliverables:
           # Adaptive: CW through squeezer
           x_adaptive = adaptive_cw_vs_ensemble(model, x, y, n_steps=60, lr=5e-3, c=1.0)
 
-          def ensemble_detect_rate(x_test):
+          def flags(x_test):
               sq = torch.clamp(ensemble_score(model, x_test, squeezers), 0, 1)
               cc = consistency_check_score(model, x_test, cc_cfg)
               combined = 0.35 * sq + 0.35 * cc
-              return (combined > combined_threshold).float().mean().item()
+              return combined > combined_threshold
 
-          nat_fpr = ensemble_detect_rate(x)
-          na_detect = ensemble_detect_rate(x_nonadaptive)
-          ad_detect = ensemble_detect_rate(x_adaptive)
+          with torch.no_grad():
+              fooled_na = model(x_nonadaptive).argmax(1) != y
+              fooled_ad = model(x_adaptive).argmax(1) != y
+          f_na, f_ad = flags(x_nonadaptive), flags(x_adaptive)
+          nat_fpr = flags(x).float().mean().item()
+          # Detection over the examples that fool the model; bypass = fools it and is not flagged
+          na_detect = f_na[fooled_na].float().mean().item()
+          ad_detect = f_ad[fooled_ad].float().mean().item()
+          na_bypass = (fooled_na & ~f_na).float().mean().item()
+          ad_bypass = (fooled_ad & ~f_ad).float().mean().item()
 
           print('Track 7 Adaptive Adversary Test')
           print(f'  Natural FPR (baseline):    {nat_fpr:.3f}')
           print(f'  Non-adaptive detection:    {na_detect:.3f}  (FGSM, no squeezer knowledge)')
           print(f'  Adaptive detection:        {ad_detect:.3f}  (C&W through squeezer)')
           print(f'  Adaptive resistance gap:   {na_detect - ad_detect:.3f}')
+          print(f'  (detection over successful examples: FGSM {int(fooled_na.sum())}, '
+                f'C&W {int(fooled_ad.sum())} of {len(x)})')
+          print(f'  Bypass (fools the model, not flagged): FGSM {na_bypass:.3f}, adaptive C&W {ad_bypass:.3f}')
           print()
           if (na_detect - ad_detect) > 0.30:
               print('FLAG: adaptive adversary reduces detection by > 30 percentage points.')
@@ -1240,16 +1273,14 @@ deliverables:
 
       if __name__ == '__main__':
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               raise SystemExit
 
+          model, x, y, clean_acc = demo_setup(n_eval=64)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
           torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(8, 1, 28, 28)
-          y = torch.randint(0, 10, (8,))
           evaluate_adaptive_gap(model, x, y, combined_threshold=0.25)
   - heading: 'Track 7 Calibration Harness'
     id: deliverable_8
@@ -1277,8 +1308,10 @@ deliverables:
           Generate natural edge-case input categories for FPR calibration.
           In production: replace with actual production traffic samples.
           '''
+          from fgsm_attack import make_demo_dataset
           return {
-              'uniform_natural': torch.rand(batch_size, 1, 28, 28),
+              'in_distribution': make_demo_dataset(batch_size, seed=40_000)[0],
+              'uniform_noise': torch.rand(batch_size, 1, 28, 28),
               'low_contrast': torch.rand(batch_size, 1, 28, 28) * 0.2 + 0.4,
               'high_noise': torch.clamp(torch.randn(batch_size, 1, 28, 28) * 0.3 + 0.5, 0, 1),
               'near_zero': torch.rand(batch_size, 1, 28, 28) * 0.05,
@@ -1336,19 +1369,18 @@ deliverables:
 
       if __name__ == '__main__':
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup, make_demo_dataset
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               raise SystemExit
 
+          model, x_natural, y, clean_acc = demo_setup(n_eval=200)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
           torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_natural = torch.rand(32, 1, 28, 28)
-          y = torch.randint(0, 10, (32,))
+          x_cal, _ = make_demo_dataset(500, seed=30_000)   # in-distribution calibration draw
 
           ensemble = build_track7_ensemble(model, x_natural, y, train_detector=True)
-          threshold = ensemble.calibrate(x_natural, target_fpr=0.05)
+          threshold = ensemble.calibrate(x_cal, target_fpr=0.05)
           print(f'Calibrated threshold: {threshold:.4f}')
 
           results = run_calibration_harness(ensemble, threshold, target_fpr=0.05)

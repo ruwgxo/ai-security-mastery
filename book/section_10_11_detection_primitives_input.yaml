@@ -192,6 +192,9 @@ prose_content:
           ROC curve (true positive rate vs false positive rate as tau varies) determines the
           operating point. For production deployments, a false positive rate of 1-5% is typically
           acceptable; the threshold is set to achieve this rate on the natural input held-out set.
+          squeezer_ensemble.py calibrates its threshold this way on 500 separate natural images of
+          the demo task: on held-out images it flags 5.0% of natural inputs and 80.6% of the
+          successful FGSM and PGD-20 examples at epsilon=8/255.
       - type: prose
         text: >
           One calibration failure mode deserves explicit attention: natural inputs near decision
@@ -210,7 +213,12 @@ prose_content:
           (which may concentrate perturbation in spatial patterns that survive blurring). Bit-depth
           reduction catches fine-grained perturbations but misses large sparse perturbations (L0
           attacks). JPEG compression catches periodic structured perturbations but may not catch
-          sparse random ones.
+          sparse random ones. On the chapter's demo task, feature_squeezer.py measures how uneven
+          the coverage is: of the 67 FGSM examples at epsilon=8/255 that fool the trained ToyLinear,
+          Gaussian blur (sigma=1) and the JPEG approximation each flag 97.0% at a fixed threshold of
+          0.10, with 18.5% and 15.0% of natural images flagged; sigma=0.5 flags 83.6% with 8.0%
+          false positives; 5-bit depth reduction flags none, because an 8/255 perturbation is as
+          large as one 5-bit quantisation step and survives the rounding.
       - type: prose
         text: >
           A squeezer ensemble runs multiple squeezers and flags an input if any squeezer produces a
@@ -250,7 +258,11 @@ prose_content:
           squeezed input. The resulting adversarial example misclassifies even after squeezing -- it
           is adversarial both before and after the squeezer is applied, so the squeezer score is
           near zero despite the example being adversarial. The Section 10.5 defence_evaluator_cw.py
-          deliverable implements exactly this attack.
+          deliverable implements exactly this attack. squeezer_adaptive_adversary_test.py measures
+          its effect on the squeezer ensemble on the demo task: detection of the C&W examples that
+          fool the model falls from 75.8% (non-adaptive) to 59.3% (adaptive through the sigma=1
+          squeeze), and the share of inputs that fool the model unflagged rises from 12.5% to 17.2%,
+          at 7.8% false positives.
       - type: prose
         text: >
           The practical implication: feature squeezing alone cannot be the complete Track 7
@@ -325,13 +337,14 @@ prose_content:
           for the primary -- 80ms total, well over the 50ms budget.
       - type: prose
         text: >
-          The squeezer_latency_benchmark.py deliverable measures per-squeezer latency under load and
-          produces a recommendation for maximum ensemble size given the primary model's inference
-          latency. The Section 10.13 gateway uses this recommendation to configure the Track 7
-          pre-inference stage. For models where inference is very expensive (large transformers,
-          multi-modal models), limiting the squeezer ensemble to one or two squeezers and relying
-          more heavily on the post-inference consistency checker (Section 10.12) is the correct
-          latency-aware architectural choice.
+          The squeezer_latency_benchmark.py deliverable measures per-squeezer latency and compares
+          the sequential and parallel totals with the budget. On the chapter's toy model every pass
+          takes well under a millisecond, so its output shows the method; the 20ms figures above are
+          an illustration for a production-sized model. The Section 10.13 gateway uses this
+          recommendation to configure the Track 7 pre-inference stage. For models where inference is
+          very expensive (large transformers, multi-modal models), limiting the squeezer ensemble to
+          one or two squeezers and relying more heavily on the post-inference consistency checker
+          (Section 10.12) is the correct latency-aware architectural choice.
 reference_materials:
   - heading: 'Three Canonical Squeezers: Parameters, Coverage, and Latency'
     id: table_1
@@ -354,8 +367,9 @@ reference_materials:
   - heading: 'Squeezer Coverage Matrix: Attack Family vs Squeezer Effectiveness'
     id: table_2
     description: >
-      Detection rate estimates for each squeezer against each attack family at epsilon=8/255 (image
-      domain). H=high, M=moderate, L=low
+      Illustrative detection rate estimates for each squeezer against each attack family at
+      epsilon=8/255 (image domain), not measured here; the chapter's demo task measures the FGSM row
+      in feature_squeezer.py, where 5-bit depth reduction catches none. H=high, M=moderate, L=low
     table:
       columns:
         - 'Attack family'
@@ -403,8 +417,8 @@ deliverables:
     notes: >
       Python 3.12, single quotes throughout per book convention. Requires: torch,
       torch.nn.functional. JPEG squeezer approximated via downsample/upsample (avoids PIL
-      dependency; real production should use PIL JPEG encode/decode for accuracy). Import ToyLinear
-      from fgsm_attack.py for demonstration.
+      dependency; real production should use PIL JPEG encode/decode for accuracy). The demo uses
+      fgsm and demo_setup from fgsm_attack.py (a ToyLinear trained on the synthetic demo task).
     code: |
       # feature_squeezer.py
       # Section 10.11: Feature Squeezer Library
@@ -523,20 +537,21 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm, attack_success_rate
+              from fgsm_attack import fgsm, demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(32, 1, 28, 28)
-          y = torch.randint(0, 10, (32,))
+          model, x, y, clean_acc = demo_setup(n_eval=200)
           eps = 8.0 / 255.0
           x_adv = fgsm(model, x, y, epsilon=eps)
+          with torch.no_grad():
+              fooled = model(x_adv).argmax(dim=1) != y
+          x_adv = x_adv[fooled]   # detection is measured on examples that fool the model
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          print(f'FGSM eps=8/255 fools the model on {len(x_adv)} of {len(x)} correctly classified images')
 
-          print('Feature Squeezer Detection Rates on FGSM adversarial examples')
+          print('Feature Squeezer Detection Rates on those examples (FPR on the natural images)')
           print(f'{"Squeezer":<22} {"threshold":<12} {"ADV_detect":<14} {"NAT_FPR"}')
           print('-' * 55)
           for cfg in build_default_squeezers():
@@ -641,25 +656,29 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm
+              from fgsm_attack import fgsm, demo_setup, make_demo_dataset
               from pgd_attack import pgd_linf
           except ImportError:
               print('Run from directory containing fgsm_attack.py and pgd_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_nat = torch.rand(64, 1, 28, 28)
-          y = torch.randint(0, 10, (64,))
+          model, x_nat, y, clean_acc = demo_setup(n_eval=200)
+          # Calibration images are a separate held-out draw, so the FPR below is measured, not fitted
+          x_cal, _ = make_demo_dataset(500, seed=30_000)
           eps = 8.0 / 255.0
           x_fgsm = fgsm(model, x_nat, y, epsilon=eps)
           x_pgd = pgd_linf(model, x_nat, y, eps, eps / 10.0, n_steps=20, n_restarts=1)
+          with torch.no_grad():
+              x_fgsm = x_fgsm[model(x_fgsm).argmax(dim=1) != y]   # successful examples only
+              x_pgd = x_pgd[model(x_pgd).argmax(dim=1) != y]
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          print(f'Successful adversarial examples at eps=8/255: FGSM {len(x_fgsm)}, PGD-20 {len(x_pgd)} '
+                f'of {len(x_nat)} natural images')
 
           squeezers = build_default_squeezers()
 
           # Calibrate threshold for 5% FPR on natural images
-          threshold = calibrate_threshold(model, x_nat, squeezers, target_fpr=0.05)
+          threshold = calibrate_threshold(model, x_cal, squeezers, target_fpr=0.05)
           print(f'Calibrated ensemble threshold (5% FPR): {threshold:.4f}')
 
           for label, x_test in [('Natural', x_nat), ('FGSM', x_fgsm), ('PGD-20', x_pgd)]:
@@ -797,20 +816,18 @@ deliverables:
                 f'({"within" if parallel_total <= budget_ms else "EXCEEDS"} {budget_ms:.0f}ms budget)')
           print()
           print('Recommendation: run all squeezers in parallel with primary inference.')
-          print('Latency overhead = transform time only (~1-3ms); model passes overlap.')
+          print(f'Latency overhead = transform time only (here at most {max(r.transform_ms for r in results):.2f} ms '
+                f'on this toy model); model passes overlap.')
 
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(1, 1, 28, 28)  # single sample (production: batch=1)
+          model, x, _, _ = demo_setup(n_eval=1)   # single sample (production: batch=1)
 
           squeezers = build_default_squeezers()
           primary_ms = primary_model_latency(model, x)
@@ -1098,20 +1115,30 @@ deliverables:
           scores_ad = ensemble_score(model, x_adaptive, squeezers)
           scores_nat = ensemble_score(model, x, squeezers)
 
-          detect_na = (scores_na > threshold).float().mean().item()
-          detect_ad = (scores_ad > threshold).float().mean().item()
+          with torch.no_grad():
+              fooled_na = model(x_nonadaptive).argmax(1) != y
+              fooled_ad = model(x_adaptive).argmax(1) != y
+          # Detection over the examples that fool the model; bypass = fools it and is not flagged
+          detect_na = (scores_na[fooled_na] > threshold).float().mean().item()
+          detect_ad = (scores_ad[fooled_ad] > threshold).float().mean().item()
+          bypass_na = (fooled_na & (scores_na <= threshold)).float().mean().item()
+          bypass_ad = (fooled_ad & (scores_ad <= threshold)).float().mean().item()
           fpr = (scores_nat > threshold).float().mean().item()
 
           # Attack success rates
           with torch.no_grad():
               succ_na = (model(x_nonadaptive).argmax(1) != y).float().mean().item()
-              succ_ad = (model(x_adaptive).argmax(1) != y).float().mean().item()
+              succ_ad = (model(squeeze_fn(x_adaptive)).argmax(1) != y).float().mean().item()
+              succ_ad_raw = (model(x_adaptive).argmax(1) != y).float().mean().item()
 
           print('Adaptive vs Non-Adaptive Squeezer Evaluation')
           print(f'  Natural FPR:              {fpr:.3f}')
           print(f'  Non-adaptive detection:   {detect_na:.3f}  (attack success: {succ_na:.3f})')
-          print(f'  Adaptive detection:       {detect_ad:.3f}  (attack success on squeezed: {succ_ad:.3f})')
+          print(f'  Adaptive detection:       {detect_ad:.3f}  (attack success: {succ_ad_raw:.3f}; '
+                f'after the sigma=1 squeeze: {succ_ad:.3f})')
+          print('  (detection rates are over the examples that fool the model)')
           print(f'  Detection gap:            {detect_na - detect_ad:.3f}')
+          print(f'  Bypass (fools the model, not flagged): non-adaptive {bypass_na:.3f}, adaptive {bypass_ad:.3f}')
           print()
           print('Interpretation:')
           print('  Detection gap > 0 means the adaptive adversary evades squeezing detection.')
@@ -1120,17 +1147,15 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup, make_demo_dataset
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(4, 1, 28, 28)
-          y = torch.randint(0, 10, (4,))
-          x_nat_large = torch.rand(32, 1, 28, 28)
+          model, x, y, clean_acc = demo_setup(n_eval=64)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
+          x_nat_large, _ = make_demo_dataset(500, seed=30_000)   # separate calibration draw
 
           squeezers = build_default_squeezers()
           threshold = calibrate_threshold(model, x_nat_large, squeezers, target_fpr=0.05)
@@ -1204,7 +1229,8 @@ common_mistakes:
       - label: Consequence
         value: >
           Adaptive adversaries using C&W with squeezer knowledge (Section 10.5
-          defence_evaluator_cw.py) reduce squeezer detection rates to 20-35%. High-kappa C&W
+          defence_evaluator_cw.py) reduce squeezer detection rates; on the demo task the ensemble's
+          rate falls from 75.8% to 59.3% (squeezer_adaptive_adversary_test.py). High-kappa C&W
           adversarial examples (kappa=20) further reduce detection rates. Physical adversarial
           patches are not effectively caught by per-pixel squeezing. The system is deployed
           believing it is defended when it is not against motivated adversaries who know squeezing
@@ -1255,17 +1281,17 @@ common_mistakes:
         value: >
           Stakeholders believe the system is 80% protected. A motivated adversary who reads the
           squeezer configuration (either from published documentation or adaptive probing) reduces
-          detection to 20-35% using adaptive C&W. The gap between the reported 80% and actual 20-35%
-          is not disclosed in the security posture until an actual adversarial evasion incident is
+          detection using adaptive C&W. The gap between the reported figure and the adaptive one is
+          not disclosed in the security posture until an actual adversarial evasion incident is
           discovered.
       - label: 'Correct Approach'
         value: >
           Always report two detection rate figures: non-adaptive (FGSM/PGD adversaries who do not
           know the squeezer configuration) and adaptive (C&W with squeezer knowledge, using
-          squeezer_adaptive_adversary_test.py). The honest production statement is: "Track 7 detects
-          80% of non-adaptive adversarial examples and 35% of adaptive adversarial examples against
-          squeezing alone; the three-primitive ensemble reduces the adaptive gap." This sets
-          accurate expectations and motivates the full ensemble.
+          squeezer_adaptive_adversary_test.py). On the demo task the honest statement is: "the
+          squeezer ensemble detects 76% of non-adaptive and 59% of adaptive C&W examples; the
+          three-primitive ensemble reduces the adaptive gap." This sets accurate expectations and
+          motivates the full ensemble.
 section_summary:
   compact: >
     Feature squeezing detects adversarial examples through their sensitivity to input
@@ -1286,7 +1312,7 @@ section_summary:
     - 'Three squeezers: Gaussian blur (L-inf attacks), bit-depth reduction (fine-grained), JPEG (structured frequency) -- each covers different attack families'
     - 'Threshold calibration must include hard natural examples near the decision boundary; easy-image calibration over-fits and fails in production'
     - 'Parallel squeezer execution is mandatory: sequential execution triples/quadruples latency and violates the 50ms P99 gateway budget'
-    - 'Single squeezer is insufficient: adaptive C&W reduces detection to 20-35%; the three-primitive Track 7 ensemble (squeezing + consistency + classifier) is required'
+    - 'Squeezing alone is insufficient: adaptive C&W lowers squeezer-ensemble detection (75.8% to 59.3% on the demo task); the three-primitive Track 7 ensemble (squeezing + consistency + classifier) is required'
     - 'Text analogues: Unicode NFKC normalisation + confusable replacement + zero-width removal; route text inputs to text canonicalisers, not image squeezers'
 next:
   kind: section
