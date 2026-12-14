@@ -84,6 +84,10 @@ def _para_kinds(lines):
             R.add('wrap_marker_kept_as_text', line=l.strip()[:80])
             k = 'text'
         if k == 'indent' and kinds and kinds[-1] in ('item', 'cont'): k = 'cont'
+        if k == 'cont' and F1_RULES[0] and re.match(r'\s+(YES|NO)\b.*\s(→|->)\s', l):
+            # chapter 1 (1.14): an item's indented "YES → ..." / "NO → ..." lines are branches of a decision
+            # tree written as text - line-structured, like the arrow-led branches of 1.01, 1.17 and 1.19
+            k = 'pre'
         kinds.append(k)
     return kinds
 
@@ -117,8 +121,10 @@ def _e_units(lines):
         nxt = lines[i + 1] if i + 1 < len(lines) else None
         if nxt is not None and (sum(x.count('"') for x in cur) % 2 or l.endswith(' ')): continue   # a trailing space marks a wrap
         fits = nxt is not None and nxt.split() and len(l.rstrip()) + 1 + len(nxt.split()[0]) <= E_WIDTH[0] - 8
+        wrapped_colon = (F1_RULES[0] and nxt is not None and not fits and l.rstrip().endswith(':')
+                         and re.fullmatch(r"[a-z][a-z ,'-]*\.", nxt.strip()))     # 1.06 "Masking effect: / outliers hide each other."
         if nxt is None or (fits and (narrow or re.search(r'[.!?;)"\']$', l.rstrip()))) \
-                or l.rstrip().endswith(':') or (narrow and UNIT_START.match(nxt)):
+                or (l.rstrip().endswith(':') and not wrapped_colon) or (narrow and UNIT_START.match(nxt)):
             units.append(cur); cur = []
     return units
 
@@ -129,6 +135,13 @@ def _f_author_break(prev, l):
 
 def _para_to_blocks(para, path):
     lines = para.split('\n')
+    if F1_RULES[0] and lines[0][:1] not in (' ', '\t') and (
+            (len(lines) >= 2 and _py_source(para) and _e_python('', para) and _f_runs_code(para))
+            or (len(lines) == 1 and re.match(r'(import|from)\s+[\w.]+(\s+import\s|\s+as\s|\s*$)', para) and _py_compiles(para))):
+        # chapter 1 (1.02, 1.04, 1.06, 1.25): a paragraph at the margin that is Python as written (statements a
+        # reader runs, not "Label: value" lines; one line only if it is an import) is a python block, lines as written
+        R.add('classified', path=path, kind='margin-python-paragraph->code(python)', text=para[:300])
+        return [{'type': 'code', 'lang': 'python', 'text': Literal(para.rstrip() + '\n')}]
     if F_RULES[0]:
         kinds = _para_kinds(lines)
         if 'item' in kinds and set(kinds) <= {'text', 'item', 'cont'} and 'text' in kinds[kinds.index('item'):]:
@@ -326,6 +339,13 @@ def _py_runs(items, path):
         first = next((n for n, l in enumerate(lines) if l[:1] in (' ', '\t') and l.strip()), None)
         ok = (first is not None and all(l[:1] in (' ', '\t') or not l.strip() for l in lines[first:])
               and (first == 0 or (lines[first - 1].rstrip().endswith(':') and all(l[:1] not in (' ', '\t') for l in lines[:first]))))
+        if ok and F1_RULES[0] and (
+                (i and isinstance(items[i - 1], str) and [l for l in items[i - 1].split('\n') if l.strip()][-1][:1] in (' ', '\t'))
+                or (first and re.match(r'(function|procedure|algorithm)\s+\w+\s*\(', lines[first - 1].strip(), re.I))):
+            # chapter 1: a run that continues a paragraph ending in indented lines that are not Python (1.16
+            # BuildTree, 1.17 kNN_predict's second paragraph), or
+            # that follows a pseudocode header ("function kNN_predict(...):", 1.17), is part of the pseudocode
+            ok = False
         got = None
         if ok:
             j = i + 1
@@ -357,7 +377,20 @@ def text_to_blocks(t, path):
         if isinstance(para, dict): blocks.append(para); continue
         if not para.strip(): continue
         ind = min(len(l) - len(l.lstrip()) for l in para.split('\n') if l.strip())
+        m0 = re.search(r'^\s*(\d+)[.)]\s', para, re.M)       # the paragraph's first numbered marker (after any lead-in)
         for b in _para_to_blocks(para, path):
+            if b['type'] == 'list' and b.get('style') == 'ordered' and m0 and F1_RULES[0]:
+                prev = blocks[-1] if blocks else None
+                start = int(m0.group(1))
+                if (prev is not None and prev.get('type') == 'list' and prev.get('style') == 'ordered' and '_start' in prev
+                        and start == prev['_start'] + sum(1 for x in prev['items'] if not isinstance(x, list))):
+                    # chapter 1 (1.01 workflow, 1.20 algorithm steps): numbered steps written one paragraph each are
+                    # one ordered list - separate lists would each restart at 1, where v1 counts on
+                    R.add('classified', path=path, kind='numbered-paragraphs-joined-into-one-ordered-list', text=para[:120])
+                    prev['items'].extend(b['items']); continue
+                b['_start'] = start
+                if start > 1:
+                    R.add('notes', path=path, note=f'ordered list numbered from {start} in v1 starts at 1 (a block between its items)', context=para[:120])
             if (F_RULES[0] and b['type'] == 'code' and b['lang'] == 'text' and blocks and blocks[-1]['type'] == 'code'
                     and blocks[-1]['lang'] == 'python' and _py_source(str(blocks[-1]['text']) + '\n' + str(b['text']))
                     and _e_python('', str(blocks[-1]['text']) + '\n' + str(b['text']))):
@@ -379,7 +412,7 @@ def text_to_blocks(t, path):
                 if EMBED_PY[0] and b['type'] == 'code' and b['lang'] == 'text': b['_paras'] = [(ind, str(b['text']))]
                 blocks.append(b)
     for b in blocks:
-        b.pop('_yaml_indent', None)
+        b.pop('_yaml_indent', None); b.pop('_start', None)
         paras = b.pop('_paras', None)
         if paras and len({i for i, _ in paras}) > 1:
             # chapter 4: merged paragraphs keep their indentation relative to each other ("  Mitigation: ..."
@@ -1090,7 +1123,16 @@ def d_node(key, val, path, legacy, level):
         if key.startswith('security_') or key == 'key_point':
             R.add('classified', path=path, kind='structured-security-note->part (a callout holds prose only)', text=val[:200])
         p = _y_part(key, path)
-        if _json_source(val): p['blocks'] = [_d_code(val, path, 'json')]
+        fenced = _f_fenced(val) if F_RULES[0] else None
+        if fenced:
+            # chapters 1-2 (1.02, 1.03): a whole value written as a Markdown fenced listing (```python ... ```) is
+            # one code block in the fence's language; the fence lines are markup the block replaces
+            lang, inner = fenced
+            R.add('classified', path=path, kind=f'fenced-value->code({lang})', text=inner[:200])
+            if lang == 'python' and not _py_compiles(inner):
+                R.add('notes', path=path, note='fenced python listing does not compile as written (kept as written)')
+            p['blocks'] = [code_block(inner, path, lang)]
+        elif _json_source(val): p['blocks'] = [_d_code(val, path, 'json')]
         elif _py_source(val):
             # chapter 3: pseudocode (a pseudocode key, a return outside any function, a "Then: ..." label
             # line) is written in Python's shape but is not Python: a text block, lines as written
@@ -1362,6 +1404,34 @@ def family_e(d, out, legacy, handled):
 # ── family F (chapters 1-2: free-form section_content) ────────────────────────
 F_RULES = [False]      # chapters 1-2 only: numbered keys and "N. " strings are ordered lists
 
+F1_RULES = [False]     # chapter 1 (1.18.0) only: a margin paragraph that is Python is a python block; an item's indented
+                       # "YES → ..." branch lines are line-structured; a numbered paragraph that continues the ordered
+                       # list before it joins that list. Chapters 2 and 4 were migrated before these rules (16 python
+                       # paragraphs, 1 decision tree, 46 and 43 restarting lists would change), so they stay off there.
+F_FENCE_OPEN = re.compile(r'^```([A-Za-z][\w+-]*)?[ \t]*$')
+
+def _f_fenced(val):
+    """(lang, inner text) when a whole value is one Markdown fenced block: the first line opens a fence
+    (```python), the last closes it (```), and no fence line is inside. Inner lines are kept as written."""
+    ls = val.strip('\n').split('\n')
+    if len(ls) < 3: return None
+    m = F_FENCE_OPEN.match(ls[0].strip())
+    if not m or ls[-1].strip() != '```' or any(l.strip().startswith('```') for l in ls[1:-1]): return None
+    inner = '\n'.join(ls[1:-1]).strip('\n')
+    return ((m.group(1) or 'text').lower(), inner + '\n') if inner.strip() else None
+
+def _f_runs_code(t):
+    """Python a reader runs - a comment line, a call, a definition, an import or a loop - not values written in
+    Python's shape ("x = [3, 4]" over "y = [0, 0]" is a worked example's notation)."""
+    if any(l.lstrip().startswith('#') for l in t.split('\n')): return True
+    tree = ast.parse(t)
+    return any(isinstance(n, (ast.Call, ast.FunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom, ast.For, ast.While))
+               for n in ast.walk(tree))
+
+def _py_compiles(t):
+    try: compile(t, '<value>', 'exec'); return True
+    except (SyntaxError, ValueError): return False
+
 def _f_numbered(val):
     """Strings "1. ...", "2. ..." .. "N. ..." in order (family F only) -> the texts without the numbers, else None."""
     if not (F_RULES[0] and val and all(isinstance(x, str) for x in val)): return None
@@ -1387,6 +1457,7 @@ def family_f(d, out, legacy, summary_extra):
     and aligned columns text blocks, author line breaks kept at the file's wrap width; a mapping keyed 1..N
     and "N. " strings in order are ordered lists."""
     EMBED_PY[0] = True; E_RULES[0] = True; F_RULES[0] = True
+    F1_RULES[0] = str((d.get('document_info') or {}).get('chapter', '')).lstrip('0') == '1'
     sc = d['section_content']
     ls = sorted(len(l.rstrip()) for s in _strings(sc) if '\n' in s.strip() for l in s.split('\n'))
     E_WIDTH[0] = ls[int(len(ls) * 0.97)] if ls else 80
