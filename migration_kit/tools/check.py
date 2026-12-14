@@ -319,7 +319,23 @@ def is_family_f(d):
 def _f_kt_groups(v):
     return isinstance(v, dict) and all(isinstance(x, list) for x in v.values())
 
+_F_OPEN = re.compile(r'^```([A-Za-z][\w+-]*)?[ \t]*$')
+
+def _f_fence(t):
+    """A whole value that is one Markdown fenced listing (1.02, 1.03): (language, the lines between the fences)."""
+    ls = t.strip('\n').split('\n')
+    if len(ls) < 3: return None
+    m = _F_OPEN.match(ls[0].strip())
+    if not m or ls[-1].strip() != '```' or any(l.strip().startswith('```') for l in ls[1:-1]): return None
+    inner = '\n'.join(ls[1:-1]).strip('\n')
+    return ((m.group(1) or 'text').lower(), inner) if inner.strip() else None
+
 def _f_pre(n):
+    if isinstance(n, str) and _f_fence(n):
+        # a fenced listing is a code block in the fence's language: the fences are markup, the lines between them
+        # the block's text (compared as v1 text kept as written; the language is checked in part_code_langs)
+        lang, inner = _f_fence(n); E_CODE_LANGS.append((lang, inner))
+        return Words(words(norm_v1(inner)))
     if isinstance(n, dict):
         if n and list(n) == list(range(1, len(n) + 1)) and all(isinstance(x, str) and '\n' not in x.strip() for x in n.values()):
             return list(n.values())
@@ -725,11 +741,11 @@ def main(a, b):
         return [str(x.get('language')).lower() for x in items if isinstance(x, dict) and 'code' in x and x.get('language')]
     l1 = langs(v1.get('implementations')) + langs(v1.get('deliverables')) + langs(v1.get('code_examples'))
     res['deliverable_langs'] = 'match' if all(a == b.get('lang') for a, b in zip(l1, [x for x in v2.get('deliverables') or []])) else 'MISMATCH'
-    if FAMILY_E[0]:          # each language+code entry is a code block in that language, text unchanged
+    if FAMILY_E[0] or FAMILY_F[0]:     # each language+code entry (and each fenced listing) is a code block in that language
         got = []
         def cb(n):
             if isinstance(n, dict):
-                if n.get('type') == 'code': got.append((n.get('lang'), n.get('text')))
+                if n.get('type') == 'code': got.append((n.get('lang'), n.get('text'))); got.append((n.get('lang'), str(n.get('text')).rstrip('\n')))
                 for x in n.values(): cb(x)
             elif isinstance(n, list): [cb(x) for x in n]
         cb(v2.get('prose_content'))

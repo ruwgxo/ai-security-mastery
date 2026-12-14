@@ -165,8 +165,8 @@ def bullets(doc, items, ordered, depth):
             sub = Doc(); walk(sub, it, depth + 1)
             doc.added += sub.added; doc.values += sub.values
             flow.append(ListItem(sub.story or [Spacer(1, 1)], value=None))
-            if ordered:   # the flowable numbers a nested item too (4.07's "Anomaly detection" sub-list)
-                n += 1; doc.added.append(f'{n}.')
+            n += 1        # the flowable numbers or bullets a nested item too (4.07's "Anomaly detection"
+            doc.added.append(f'{n}.' if ordered else '•')   # sub-list, 1.23's "Working with raw data")
             continue
         n += 1
         txt = scalar(it); doc.values.append(txt)
