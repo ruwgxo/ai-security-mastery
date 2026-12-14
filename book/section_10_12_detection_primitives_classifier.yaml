@@ -479,30 +479,31 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm
+              from fgsm_attack import fgsm, demo_setup, make_demo_dataset
               from pgd_attack import pgd_linf
           except ImportError:
               print('Run from directory containing fgsm_attack.py and pgd_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_nat = torch.rand(32, 1, 28, 28)
-          y = torch.randint(0, 10, (32,))
+          model, x_nat, y, clean_acc = demo_setup(n_eval=200)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          x_cal, _ = make_demo_dataset(500, seed=30_000)   # separate calibration draw
           eps = 8.0 / 255.0
 
           cfg = ConsistencyConfig(n_variants=20, sigma=0.02, threshold=0.25)
           # Calibrate threshold on natural inputs
-          calibrated_tau = calibrate_consistency_threshold(model, x_nat, cfg)
+          calibrated_tau = calibrate_consistency_threshold(model, x_cal, cfg)
           cfg.threshold = calibrated_tau
           print(f'Calibrated threshold (5% FPR): {calibrated_tau:.4f}')
 
-          attacks = {
-              'Natural': x_nat,
-              'FGSM eps=8/255': fgsm(model, x_nat, y, epsilon=eps),
-              'PGD-20 eps=8/255': pgd_linf(model, x_nat, y, eps, eps/10.0, 20, 1),
-          }
+          attacks = {'Natural': x_nat}
+          for name, x_adv in (('FGSM eps=8/255', fgsm(model, x_nat, y, epsilon=eps)),
+                              ('PGD-20 eps=8/255', pgd_linf(model, x_nat, y, eps, eps/10.0, 20, 1))):
+              with torch.no_grad():
+                  attacks[name] = x_adv[model(x_adv).argmax(dim=1) != y]   # successful examples only
+          print('Adversarial rows use only the examples that fool the model: '
+                + ', '.join(f'{k} {len(v)}' for k, v in attacks.items() if k != 'Natural')
+                + f' of {len(x_nat)}')
           fragility_vs_attack(model, attacks, x_nat, y, cfg)
 
 
@@ -588,10 +589,18 @@ deliverables:
                   nn.ReLU(),
                   nn.Linear(hidden, 2),
               )
+              # Feature standardisation, fitted on the training images (fit_scaler)
+              self.register_buffer('feat_mean', torch.zeros(n_features))
+              self.register_buffer('feat_std', torch.ones(n_features))
+
+          def fit_scaler(self, x: Tensor) -> None:
+              '''Standardise each feature with the mean and spread of the training images.'''
+              f = extract_features(x)
+              self.feat_mean, self.feat_std = f.mean(dim=0), f.std(dim=0) + 1e-8
 
           def forward(self, x: Tensor) -> Tensor:
               '''x: raw input images (N, C, H, W). Returns logits (N, 2).'''
-              features = extract_features(x)
+              features = (extract_features(x) - self.feat_mean) / self.feat_std
               return self.net(features)
 
 
@@ -599,8 +608,8 @@ deliverables:
           model_victim: nn.Module,
           x_natural: Tensor,
           y_true: Tensor,
-          n_epochs: int = 30,
-          lr: float = 1e-3,
+          n_epochs: int = 100,
+          lr: float = 1e-2,
           adv_eps: float = 8.0 / 255.0,
       ) -> AdversarialDetectorClassifier:
           '''
@@ -626,6 +635,7 @@ deliverables:
           ])
           idx = torch.randperm(x_train.size(0))
           x_train, y_labels = x_train[idx], y_labels[idx]
+          detector.fit_scaler(x_train)
 
           detector.train()
           for epoch in range(n_epochs):
@@ -654,10 +664,13 @@ deliverables:
           x_natural: Tensor,
           y_true: Tensor,
           threshold: float = 0.5,
+          x_eval: Tensor = None,
+          y_eval: Tensor = None,
       ) -> None:
           '''
-          Cross-attack generalisation: train on two attack families, test on held-out.
-          Demonstrates that detector generalises to unseen attack families.
+          Cross-attack generalisation: train on one attack family, test on the held-out one.
+          Tests whether the detector generalises to an unseen attack family.
+          x_eval, y_eval: held-out images to test on (default: the training images).
           '''
           from fgsm_attack import fgsm
           from pgd_attack import pgd_linf
@@ -676,16 +689,22 @@ deliverables:
                   torch.ones(train_adv.size(0), dtype=torch.long),
               ])
               detector = AdversarialDetectorClassifier()
-              opt = torch.optim.Adam(detector.parameters(), lr=1e-3)
+              detector.fit_scaler(x_train)
+              opt = torch.optim.Adam(detector.parameters(), lr=1e-2)
               crit = nn.CrossEntropyLoss()
               detector.train()
-              for _ in range(20):
+              for _ in range(100):
                   opt.zero_grad()
                   crit(detector(x_train), y_train).backward()
                   opt.step()
               detector.eval()
-              scores_ho = adversarial_detector_score(detector, attacks[held_out_name])
-              scores_nat = adversarial_detector_score(detector, x_natural)
+              x_ev, y_ev = (x_natural, y_true) if x_eval is None else (x_eval, y_eval)
+              x_ho = (fgsm(model_victim, x_ev, y_ev, epsilon=adv_eps) if held_out_name == 'FGSM'
+                      else pgd_linf(model_victim, x_ev, y_ev, adv_eps, adv_eps/10.0, 10, 1))
+              with torch.no_grad():
+                  x_ho = x_ho[model_victim(x_ho).argmax(1) != y_ev]   # successful examples only
+              scores_ho = adversarial_detector_score(detector, x_ho)
+              scores_nat = adversarial_detector_score(detector, x_ev)
               detect_ho = (scores_ho > threshold).float().mean().item()
               fpr = (scores_nat > threshold).float().mean().item()
               print(f'  Held out {held_out_name}: detection={detect_ho:.3f}, FPR={fpr:.3f}')
@@ -693,30 +712,41 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm
+              from fgsm_attack import fgsm, demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
+          victim, x_all, y_all, clean_acc = demo_setup(n_eval=400)
+          # Train the detector on 200 images and test it on 200 others
+          x_nat, y, x_test, y_test = x_all[:200], y_all[:200], x_all[200:], y_all[200:]
+          print(f'Victim ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          print(f'Detector trained on {len(x_nat)} natural images and their FGSM/PGD versions; '
+                f'tested on {len(x_test)} held-out images')
           torch.manual_seed(42)
-          victim = ToyLinear()
-          victim.eval()
-          x_nat = torch.rand(64, 1, 28, 28)
-          y = torch.randint(0, 10, (64,))
           eps = 8.0 / 255.0
 
           print('Training adversarial detector classifier...')
-          detector = train_adversarial_detector(victim, x_nat, y, n_epochs=30)
+          detector = train_adversarial_detector(victim, x_nat, y)
 
-          x_fgsm = fgsm(victim, x_nat, y, epsilon=eps)
-          scores_nat = adversarial_detector_score(detector, x_nat)
+          x_fgsm = fgsm(victim, x_test, y_test, epsilon=eps)
+          with torch.no_grad():
+              x_fgsm = x_fgsm[victim(x_fgsm).argmax(1) != y_test]   # successful examples only
+          scores_nat = adversarial_detector_score(detector, x_test)
           scores_adv = adversarial_detector_score(detector, x_fgsm)
           threshold = 0.5
           print(f'Adversarial detector at threshold={threshold}:')
           print(f'  Natural FPR:  {(scores_nat > threshold).float().mean().item():.3f}')
-          print(f'  FGSM detect:  {(scores_adv > threshold).float().mean().item():.3f}')
+          print(f'  FGSM detect:  {(scores_adv > threshold).float().mean().item():.3f} '
+                f'({len(x_fgsm)} successful held-out FGSM examples)')
+          from fgsm_attack import make_demo_dataset
+          x_cal, _ = make_demo_dataset(500, seed=30_000)   # separate natural draw for calibration
+          tau = adversarial_detector_score(detector, x_cal).quantile(0.95).item()
+          print(f'Adversarial detector at a threshold calibrated for 5% FPR ({tau:.3f}):')
+          print(f'  Natural FPR:  {(scores_nat > tau).float().mean().item():.3f}')
+          print(f'  FGSM detect:  {(scores_adv > tau).float().mean().item():.3f}')
           print()
-          cross_attack_generalisation_test(victim, x_nat, y)
+          cross_attack_generalisation_test(victim, x_nat, y, x_eval=x_test, y_eval=y_test)
 
 
       if __name__ == '__main__':
@@ -998,34 +1028,39 @@ deliverables:
           detector = None
           if train_detector:
               print('Training adversarial detector classifier...')
-              detector = train_adversarial_detector(model, x_natural, y_true, n_epochs=20)
+              detector = train_adversarial_detector(model, x_natural, y_true)
           return Track7Ensemble(model, adversarial_detector=detector)
 
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm
+              from fgsm_attack import fgsm, demo_setup, make_demo_dataset
               from pgd_attack import pgd_linf
           except ImportError:
               print('Run from directory containing fgsm_attack.py and pgd_attack.py')
               return
 
+          model, x_all, y_all, clean_acc = demo_setup(n_eval=400)
+          # Detector trained on the first 200 images; measured on the other 200;
+          # threshold set on a separate natural draw
+          x_nat, y, x_test, y_test = x_all[:200], y_all[:200], x_all[200:], y_all[200:]
+          x_cal, _ = make_demo_dataset(500, seed=30_000)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
           torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_nat = torch.rand(32, 1, 28, 28)
-          y = torch.randint(0, 10, (32,))
           eps = 8.0 / 255.0
 
           ensemble = build_track7_ensemble(model, x_nat, y, train_detector=True)
-          threshold = ensemble.calibrate(x_nat, target_fpr=0.05)
+          threshold = ensemble.calibrate(x_cal, target_fpr=0.05)
           print(f'Calibrated ensemble threshold (5% FPR): {threshold:.4f}')
 
-          attacks = {
-              'Natural': x_nat,
-              'FGSM eps=8/255': fgsm(model, x_nat, y, epsilon=eps),
-              'PGD-20': pgd_linf(model, x_nat, y, eps, eps/10.0, 20, 1),
-          }
+          attacks = {'Natural': x_test}
+          for name, x_adv in (('FGSM eps=8/255', fgsm(model, x_test, y_test, epsilon=eps)),
+                              ('PGD-20', pgd_linf(model, x_test, y_test, eps, eps/10.0, 20, 1))):
+              with torch.no_grad():
+                  attacks[name] = x_adv[model(x_adv).argmax(1) != y_test]   # successful examples only
+          print('Adversarial rows use only successful examples: '
+                + ', '.join(f'{k} {len(v)}' for k, v in attacks.items() if k != 'Natural')
+                + f' of {len(x_test)} held-out images')
           print()
           print(f'{"Attack":<22} {"sq_score":<12} {"cc_score":<12} {"det_score":<12} {"combined":<10} {"detect"}')
           print('-' * 80)
@@ -1083,27 +1118,39 @@ deliverables:
           x_natural,
           y_true,
           target_fpr: float = 0.05,
+          x_eval=None,
+          y_eval=None,
+          x_cal=None,
       ) -> None:
+          '''
+          x_natural, y_true: images the adversarial detector is trained on.
+          x_eval, y_eval:    held-out images to attack and measure on (default: x_natural).
+          x_cal:             natural images that set each threshold (default: x_natural).
+          Adversarial rows count only the examples that fool the model.
+          '''
           eps = 8.0 / 255.0
+          x_eval, y_eval = (x_natural, y_true) if x_eval is None else (x_eval, y_eval)
+          x_cal = x_natural if x_cal is None else x_cal
           print('Building attack suite...')
-          attacks = build_attack_suite(model, x_natural, y_true, eps)
-          attacks_all = {'Natural': x_natural, **attacks}
+          attacks = build_attack_suite(model, x_eval, y_eval, eps)
+          with torch.no_grad():
+              attacks = {k: v[model(v).argmax(1) != y_eval] for k, v in attacks.items()}
+          print('Successful examples: ' + ', '.join(f'{k} {len(v)}' for k, v in attacks.items())
+                + f' of {len(x_eval)}')
+          attacks_all = {'Natural': x_eval, **attacks}
 
           squeezers = build_default_squeezers()
           cc_cfg = ConsistencyConfig(n_variants=20, sigma=0.02)
 
           print('Training adversarial detector...')
-          x_adv_train = torch.cat(list(attacks.values()))
-          y_adv_labels = torch.ones(x_adv_train.size(0), dtype=torch.long)
-          y_nat_labels = torch.zeros(x_natural.size(0), dtype=torch.long)
-          detector = train_adversarial_detector(model, x_natural, y_true, n_epochs=25)
+          detector = train_adversarial_detector(model, x_natural, y_true)
 
           # Calibrate thresholds on natural inputs
-          sq_scores_nat = ensemble_score(model, x_natural, squeezers)
+          sq_scores_nat = ensemble_score(model, x_cal, squeezers)
           sq_threshold = sq_scores_nat.quantile(1.0 - target_fpr).item()
-          cc_scores_nat = consistency_check_score(model, x_natural, cc_cfg)
+          cc_scores_nat = consistency_check_score(model, x_cal, cc_cfg)
           cc_threshold = cc_scores_nat.quantile(1.0 - target_fpr).item()
-          det_scores_nat = adversarial_detector_score(detector, x_natural)
+          det_scores_nat = adversarial_detector_score(detector, x_cal)
           det_threshold = det_scores_nat.quantile(1.0 - target_fpr).item()
 
           print(f'\nCalibrated thresholds (target FPR={target_fpr}):')
@@ -1111,33 +1158,34 @@ deliverables:
           print(f'  Consistency check: {cc_threshold:.4f}')
           print(f'  Adv. detector:     {det_threshold:.4f}')
 
-          print(f'\n{"Attack":<28} {"Squeezer":<12} {"Consistency":<14} {"Detector":<12} {"Ensemble (max)"}')
+          print(f'\n{"Attack":<28} {"Squeezer":<12} {"Consistency":<14} {"Detector":<12} {"Any fires"}')
           print('-' * 80)
+          rate = lambda t: t.float().mean().item()
           for name, x_test in attacks_all.items():
-              sq = (ensemble_score(model, x_test, squeezers) > sq_threshold).float().mean().item()
-              cc = (consistency_check_score(model, x_test, cc_cfg) > cc_threshold).float().mean().item()
-              det = (adversarial_detector_score(detector, x_test) > det_threshold).float().mean().item()
-              ensemble_rate = max(sq, cc, det)
-              print(f'{name:<28} {sq:<12.3f} {cc:<14.3f} {det:<12.3f} {ensemble_rate:.3f}')
+              sq = ensemble_score(model, x_test, squeezers) > sq_threshold
+              cc = consistency_check_score(model, x_test, cc_cfg) > cc_threshold
+              det = adversarial_detector_score(detector, x_test) > det_threshold
+              print(f'{name:<28} {rate(sq):<12.3f} {rate(cc):<14.3f} {rate(det):<12.3f} {rate(sq | cc | det):.3f}')
 
           print()
-          print('Ensemble (max) = flag if ANY primitive fires.')
-          print('Coverage gaps visible in table motivate the three-primitive design.')
+          print('Any fires = the input is flagged if at least one primitive fires (per input).')
+          print('Each primitive alone is set to the target FPR, so "any fires" on natural images can be higher.')
 
 
       if __name__ == '__main__':
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup, make_demo_dataset
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               raise SystemExit
 
+          model, x_all, y_all, clean_acc = demo_setup(n_eval=400)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          print('Detector trained on 200 images; rates measured on 200 others; thresholds set on a separate draw')
+          x_cal, _ = make_demo_dataset(500, seed=30_000)
           torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_nat = torch.rand(32, 1, 28, 28)
-          y = torch.randint(0, 10, (32,))
-          run_comparison_harness(model, x_nat, y, target_fpr=0.05)
+          run_comparison_harness(model, x_all[:200], y_all[:200], target_fpr=0.05,
+                                 x_eval=x_all[200:], y_eval=y_all[200:], x_cal=x_cal)
 common_mistakes:
   - subject: >
       Using sigma much larger than the adversarial epsilon in the consistency check, producing high
