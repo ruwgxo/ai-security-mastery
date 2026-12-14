@@ -7,6 +7,8 @@ building, the PDF's extracted text (pdftotext) is compared with what was recorde
 character (whitespace ignored), so a truncated cell, a lost line of code or an extra word fails.
 
 Usage: chapter_pdf.py BOOK_DIR CHAPTER_NUMBER OUT.pdf
+       chapter_pdf.py --files OUT.pdf FILE.yaml...   (the named files, in the order given: a review copy of
+       the sections a book-wide change touched)
 Prints a JSON report and exits 1 if the check fails."""
 import sys, os, re, glob, json, subprocess, collections
 import yaml
@@ -264,9 +266,9 @@ def chapter_files(book, ch):
     return ([idx] if os.path.exists(idx) else []) + secs
 
 
-def main(book, ch, out):
-    ch = int(ch); doc = Doc(); leaves = []
-    files = chapter_files(book, ch)
+def main(book, ch, out, files=None):
+    doc = Doc(); leaves = []
+    if files is None: ch = int(ch); files = chapter_files(book, ch)
     for i, f in enumerate(files):
         d = yaml.safe_load(open(f, encoding='utf-8'))
         collect(d, leaves)
@@ -276,7 +278,7 @@ def main(book, ch, out):
         if title: doc.values.append(title); doc.story.append(P(escape(title), S['h0']))
         walk(doc, d, 1)
     SimpleDocTemplate(out, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=14 * mm,
-                      bottomMargin=14 * mm, title=f'Chapter {ch} - review copy').build(doc.story)
+                      bottomMargin=14 * mm, title=f'Chapter {ch} - review copy' if ch else 'Review copy').build(doc.story)
 
     nows = lambda s: collections.Counter(re.sub(r'\s+', '', s))
     # -raw keeps a hyphen that ends a line (the default mode joins and drops it)
@@ -297,4 +299,6 @@ def main(book, ch, out):
 
 
 if __name__ == '__main__':
+    if sys.argv[1] == '--files':
+        sys.exit(main(None, None, sys.argv[2], sys.argv[3:]))
     sys.exit(main(*sys.argv[1:4]))
