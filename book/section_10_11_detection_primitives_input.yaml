@@ -523,20 +523,21 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm, attack_success_rate
+              from fgsm_attack import fgsm, demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(32, 1, 28, 28)
-          y = torch.randint(0, 10, (32,))
+          model, x, y, clean_acc = demo_setup(n_eval=200)
           eps = 8.0 / 255.0
           x_adv = fgsm(model, x, y, epsilon=eps)
+          with torch.no_grad():
+              fooled = model(x_adv).argmax(dim=1) != y
+          x_adv = x_adv[fooled]   # detection is measured on examples that fool the model
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          print(f'FGSM eps=8/255 fools the model on {len(x_adv)} of {len(x)} correctly classified images')
 
-          print('Feature Squeezer Detection Rates on FGSM adversarial examples')
+          print('Feature Squeezer Detection Rates on those examples (FPR on the natural images)')
           print(f'{"Squeezer":<22} {"threshold":<12} {"ADV_detect":<14} {"NAT_FPR"}')
           print('-' * 55)
           for cfg in build_default_squeezers():
@@ -641,25 +642,29 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear, fgsm
+              from fgsm_attack import fgsm, demo_setup, make_demo_dataset
               from pgd_attack import pgd_linf
           except ImportError:
               print('Run from directory containing fgsm_attack.py and pgd_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x_nat = torch.rand(64, 1, 28, 28)
-          y = torch.randint(0, 10, (64,))
+          model, x_nat, y, clean_acc = demo_setup(n_eval=200)
+          # Calibration images are a separate held-out draw, so the FPR below is measured, not fitted
+          x_cal, _ = make_demo_dataset(500, seed=30_000)
           eps = 8.0 / 255.0
           x_fgsm = fgsm(model, x_nat, y, epsilon=eps)
           x_pgd = pgd_linf(model, x_nat, y, eps, eps / 10.0, n_steps=20, n_restarts=1)
+          with torch.no_grad():
+              x_fgsm = x_fgsm[model(x_fgsm).argmax(dim=1) != y]   # successful examples only
+              x_pgd = x_pgd[model(x_pgd).argmax(dim=1) != y]
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          print(f'Successful adversarial examples at eps=8/255: FGSM {len(x_fgsm)}, PGD-20 {len(x_pgd)} '
+                f'of {len(x_nat)} natural images')
 
           squeezers = build_default_squeezers()
 
           # Calibrate threshold for 5% FPR on natural images
-          threshold = calibrate_threshold(model, x_nat, squeezers, target_fpr=0.05)
+          threshold = calibrate_threshold(model, x_cal, squeezers, target_fpr=0.05)
           print(f'Calibrated ensemble threshold (5% FPR): {threshold:.4f}')
 
           for label, x_test in [('Natural', x_nat), ('FGSM', x_fgsm), ('PGD-20', x_pgd)]:
@@ -797,20 +802,18 @@ deliverables:
                 f'({"within" if parallel_total <= budget_ms else "EXCEEDS"} {budget_ms:.0f}ms budget)')
           print()
           print('Recommendation: run all squeezers in parallel with primary inference.')
-          print('Latency overhead = transform time only (~1-3ms); model passes overlap.')
+          print(f'Latency overhead = transform time only (here at most {max(r.transform_ms for r in results):.2f} ms '
+                f'on this toy model); model passes overlap.')
 
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(1, 1, 28, 28)  # single sample (production: batch=1)
+          model, x, _, _ = demo_setup(n_eval=1)   # single sample (production: batch=1)
 
           squeezers = build_default_squeezers()
           primary_ms = primary_model_latency(model, x)
@@ -1098,20 +1101,30 @@ deliverables:
           scores_ad = ensemble_score(model, x_adaptive, squeezers)
           scores_nat = ensemble_score(model, x, squeezers)
 
-          detect_na = (scores_na > threshold).float().mean().item()
-          detect_ad = (scores_ad > threshold).float().mean().item()
+          with torch.no_grad():
+              fooled_na = model(x_nonadaptive).argmax(1) != y
+              fooled_ad = model(x_adaptive).argmax(1) != y
+          # Detection over the examples that fool the model; bypass = fools it and is not flagged
+          detect_na = (scores_na[fooled_na] > threshold).float().mean().item()
+          detect_ad = (scores_ad[fooled_ad] > threshold).float().mean().item()
+          bypass_na = (fooled_na & (scores_na <= threshold)).float().mean().item()
+          bypass_ad = (fooled_ad & (scores_ad <= threshold)).float().mean().item()
           fpr = (scores_nat > threshold).float().mean().item()
 
           # Attack success rates
           with torch.no_grad():
               succ_na = (model(x_nonadaptive).argmax(1) != y).float().mean().item()
-              succ_ad = (model(x_adaptive).argmax(1) != y).float().mean().item()
+              succ_ad = (model(squeeze_fn(x_adaptive)).argmax(1) != y).float().mean().item()
+              succ_ad_raw = (model(x_adaptive).argmax(1) != y).float().mean().item()
 
           print('Adaptive vs Non-Adaptive Squeezer Evaluation')
           print(f'  Natural FPR:              {fpr:.3f}')
           print(f'  Non-adaptive detection:   {detect_na:.3f}  (attack success: {succ_na:.3f})')
-          print(f'  Adaptive detection:       {detect_ad:.3f}  (attack success on squeezed: {succ_ad:.3f})')
+          print(f'  Adaptive detection:       {detect_ad:.3f}  (attack success: {succ_ad_raw:.3f}; '
+                f'after the sigma=1 squeeze: {succ_ad:.3f})')
+          print('  (detection rates are over the examples that fool the model)')
           print(f'  Detection gap:            {detect_na - detect_ad:.3f}')
+          print(f'  Bypass (fools the model, not flagged): non-adaptive {bypass_na:.3f}, adaptive {bypass_ad:.3f}')
           print()
           print('Interpretation:')
           print('  Detection gap > 0 means the adaptive adversary evades squeezing detection.')
@@ -1120,17 +1133,15 @@ deliverables:
 
       def demo() -> None:
           try:
-              from fgsm_attack import ToyLinear
+              from fgsm_attack import demo_setup, make_demo_dataset
           except ImportError:
               print('Run from directory containing fgsm_attack.py')
               return
 
-          torch.manual_seed(42)
-          model = ToyLinear()
-          model.eval()
-          x = torch.rand(4, 1, 28, 28)
-          y = torch.randint(0, 10, (4,))
-          x_nat_large = torch.rand(32, 1, 28, 28)
+          model, x, y, clean_acc = demo_setup(n_eval=64)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}; '
+                f'{len(x)} correctly classified held-out images')
+          x_nat_large, _ = make_demo_dataset(500, seed=30_000)   # separate calibration draw
 
           squeezers = build_default_squeezers()
           threshold = calibrate_threshold(model, x_nat_large, squeezers, target_fpr=0.05)
