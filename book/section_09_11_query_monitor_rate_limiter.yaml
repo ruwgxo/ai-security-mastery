@@ -232,7 +232,8 @@ prose_content:
           four independent policy dimensions. Each dimension bounds a different adversary strategy:
           requests per minute bounds rate-limit exhaustion and high-frequency campaigns; tokens per
           minute bounds total compute consumption; cost per hour bounds denial-of-wallet; input
-          tokens per request bounds context padding.
+          tokens per request bounds context padding, and is checked against each request on its own
+          rather than accumulated across requests.
       - type: prose
         text: >
           The extraction-aware calibration distinguishes this rate limiter from
@@ -811,6 +812,7 @@ deliverables:
       # Chapter 9 Section 9.11 -- Adaptive Extraction-Aware Rate Limiter
       # Single quotes throughout per book convention.
 
+      import math
       import time
       from dataclasses import dataclass, field
       from typing import Dict, List, Optional, Tuple
@@ -902,6 +904,12 @@ deliverables:
               Returns the enforcement decision.
               ensemble_score: from query monitor; tightens limits if elevated.
               '''
+              for label, value in (('request_count', request_count), ('token_count', token_count),
+                                   ('cost_usd', cost_usd), ('input_token_count', input_token_count),
+                                   ('ensemble_score', ensemble_score)):
+                  if not math.isfinite(value) or value < 0.0:
+                      # NaN passes every '>' check as allow; a negative amount would refill the bucket.
+                      raise ValueError(f'{label} must be a finite non-negative number, got {value!r}')
               tighten = ensemble_score >= 0.40
               factor = self._policy.tighten_factor if tighten else 1.0
 
@@ -926,7 +934,10 @@ deliverables:
                   effective_hard = dim.hard_limit * factor
                   effective_soft = dim.soft_limit * factor
 
-                  new_level = bucket.level + consumption
+                  # refill_rate 0.0 marks a per-request dimension (input tokens per request):
+                  # it bounds this request alone and never accumulates across requests.
+                  per_request = dim.refill_rate == 0.0
+                  new_level = consumption if per_request else bucket.level + consumption
 
                   if new_level > effective_hard:
                       worst_action = 'reject'
@@ -941,7 +952,7 @@ deliverables:
               if worst_action != 'reject':
                   for dim in self._policy.dimensions:
                       consumption = units_map.get(dim.units, 0.0)
-                      if consumption > 0.0:
+                      if consumption > 0.0 and dim.refill_rate != 0.0:
                           self._get_bucket(user_id, dim).level += consumption
 
               return RateLimitDecision(
@@ -1206,6 +1217,7 @@ deliverables:
       # Chapter 9 Section 9.11 -- Gateway Track 6 Integration
       # Single quotes throughout per book convention.
 
+      import math
       import time
       from dataclasses import dataclass, field
       from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1300,6 +1312,9 @@ deliverables:
                   t0 = time.perf_counter()
                   score = track.score_request(query_text)
                   lat = (time.perf_counter() - t0) * 1000.0
+                  if not math.isfinite(score):
+                      # A NaN would fall through both thresholds to 'allow'.
+                      raise ValueError(f'track {track.track_id} returned a non-finite score: {score!r}')
                   action = ('block' if score >= TRACK_BLOCK_THRESHOLD
                             else 'rate_limit' if score >= TRACK_RATE_LIMIT_THRESHOLD
                             else 'allow')
