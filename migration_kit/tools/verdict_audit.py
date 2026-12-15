@@ -6,24 +6,27 @@ a policy action, a pass/fail gate. A function is listed when any rule below matc
   record    its return annotation names a dataclass/NamedTuple whose fields carry a verdict
             (verdict, action, decision, level, severity, status, tier, recommendation, should_*, is_alert ...)
   literal   it returns a verdict word directly (a string literal or an Enum member)
+  gate      it returns (not reasons, reasons): a pass/fail with the reasons it failed
   bool      it returns bool and its name asks a verdict question (should_*, is_alert, *_page, *_block ...)
   typename  its return annotation names a deliverable class called *Verdict, *Decision, *Alert, *Disposition,
             *Recommendation, *Classification, *Assessment, *Level, *Tier, *Severity, GateReport or GateResult
-  name      it returns str, a list of str, a dict or (bool, ...) and its name says it decides (classify, *_level,
-            severity, recommend, decision, verdict, *_action, actions_for, gate, tier, triage, route)
+  name      it is named for a verdict, decision or readiness (whatever it returns or prints), or it returns str,
+            a list of str, a dict or (bool, ...) and its name says it decides (classify, *_level, severity, recommend, decision, verdict, *_action, actions_for, gate, tier, triage, route)
   dict      it returns a dict literal with a verdict key
   flow      a verdict word appears in what it returns, directly or through a local assigned from one
 Annotations inside Optional[...], List[...], Tuple[...] and unions count.
 
   python3 tools/verdict_audit.py list BOOK_DIR                 every listed function, one line each (TSV)
-  python3 tools/verdict_audit.py test BOOK_DIR CASES.yaml OUT   extract every deliverable into OUT, run the
+  python3 tools/verdict_audit.py test BOOK_DIR CASES.yaml OUT [PREFIX]   extract every deliverable into OUT, run the
                                                                cases, write OUT/verdict_audit.json and print the
-                                                               table; exit 1 if a case fails or a listed function
-                                                               has no entry in CASES.yaml
+                                                               table (only keys starting with PREFIX); exit 1 if a
+                                                               case fails or a listed function has no entry in
+                                                               CASES.yaml
 
 CASES.yaml maps 'SS.SS filename::qualname' to either
   {not_a_verdict: reason}                    listed by a rule but returns no decision (sample data, a transport ack)
-or {cases: [...], na: {category: reason}}   every category in CATEGORIES is covered by a case or marked n/a
+or {setup: python run before each case, cases: [...], na: {category: reason}}
+                                           every category in CATEGORIES is covered by a case or marked n/a
 Each case: {category, run: python statements that set r (may import the module), expect: python expression on r}
 or {category, run, raises: ExceptionName}. A case runs in a fresh interpreter in the deliverable folder.
 """
@@ -41,7 +44,7 @@ FIELDS = re.compile(r'^(verdict|action|decision|level|severity|status|tier|risk_
                     r'escalate|promote|allow|allowed|fire|fires|triggered|should_\w+|go_no_go|passed|verdict_\w+|'
                     r'\w+_verdict|\w+_action|\w+_level|\w+_tier|flagged|is_flagged|anomalous|is_anomalous|is_anomaly|'
                     r'detected|is_detected|is_attack|is_malicious|is_bot|is_sybil|is_campaign|is_member|'
-                    r'is_regression|regressed|retrain|should_retrain|fired|exhausted|\w+_status|category)$')
+                    r'is_regression|regressed|retrain|should_retrain|fired|exhausted|admitted|admit|\w+_status|category|breach|breached)$')
 TYPENAME = re.compile(r'(Verdict|Decision|Alert|Disposition|Recommendation|Classification|Assessment|Level|Tier|'
                       r'Severity|GateReport|GateResult)$')
 NAMEV = re.compile(r'(classify|blocklist|_level$|^level_|severity|recommend|decision|verdict|_action|actions_for|^gate$|_gate$|'
@@ -131,8 +134,15 @@ def rule(fn, idx):
             for k in v.keys:
                 if isinstance(k, ast.Constant) and isinstance(k.value, str) and FIELDS.match(k.value):
                     return 'dict', k.value
+    for r in returns(fn):                            # a gate: return (not reasons, reasons)
+        v = r.value
+        if isinstance(v, ast.Tuple) and len(v.elts) == 2 and isinstance(v.elts[0], ast.UnaryOp) \
+                and isinstance(v.elts[0].op, ast.Not) and ast.unparse(v.elts[0].operand) == ast.unparse(v.elts[1]):
+            return 'gate', ast.unparse(v.elts[1])[:40]
     if ann == 'bool' and BOOLNAME.search(fn.name):
         return 'bool', fn.name
+    if re.search(r'(verdict|decide|decision|readiness|ready|go_no_go)', fn.name, re.I):
+        return 'name', fn.name                       # named for a verdict, whatever it returns (or prints)
     if re.fullmatch(r'(str|Optional\[str\]|List\[str\]|list\[str\]|Dict|dict|tuple\[bool, .*\]|Tuple\[bool, .*\]|)', ann) \
             and NAMEV.search(fn.name) and returns(fn):
         return 'name', fn.name
@@ -217,8 +227,8 @@ def extract(book, out):
     return where, coll
 
 
-def test(book, cases_path, out):
-    rows = listing(book)
+def test(book, cases_path, out, only=''):
+    rows = [r for r in listing(book) if r['key'].startswith(only)]
     where, coll = extract(book, out)
     cases = yaml.safe_load(open(cases_path)) or {}
     py = os.environ.get('PYTHON') or sys.executable
@@ -226,7 +236,7 @@ def test(book, cases_path, out):
     open(runner, 'w').write(RUNNER)
     report, bad = [], 0
     listed = {r['key'] for r in rows}
-    for k in sorted(set(cases) - listed):
+    for k in sorted(k for k in set(cases) - listed if k.startswith(only)):
         print('STALE entry (no longer listed):', k); bad += 1
     for r in rows:
         e = cases.get(r['key'])
@@ -242,7 +252,8 @@ def test(book, cases_path, out):
             for c in e.get('cases', []):
                 d = os.path.join(out, os.path.dirname(where[(r['section'], r['file'])]))
                 env = dict(os.environ, PYTHONPATH=os.path.abspath(out), PYTHONHASHSEED='0', MPLBACKEND='Agg')
-                p = subprocess.run([py, runner, json.dumps(dict(c, run=textwrap.dedent(c['run'])))], cwd=d,
+                run = textwrap.dedent(e.get('setup', '')) + '\n' + textwrap.dedent(c['run'])
+                p = subprocess.run([py, runner, json.dumps(dict(c, run=run))], cwd=d,
                                    capture_output=True, text=True, timeout=300, env=env)
                 got = [l for l in p.stdout.splitlines() if l.startswith('@@')]
                 res = json.loads(got[-1][2:]) if got else dict(ok=False, got='no result: ' + p.stderr[-400:])
@@ -270,6 +281,6 @@ if __name__ == '__main__':
         for r in listing(sys.argv[2]):
             print(f"{r['key']}\t{r['rule']}\t{r['why']}")
     elif sys.argv[1] == 'test':
-        sys.exit(test(sys.argv[2], sys.argv[3], sys.argv[4]))
+        sys.exit(test(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else ''))
     else:
         raise SystemExit(__doc__)
