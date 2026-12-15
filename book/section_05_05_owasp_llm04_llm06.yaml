@@ -1311,6 +1311,7 @@ deliverables:
       TokenBudgetManager provides the rate-limiting layer.
       """
 
+      import math
       import time
       import hashlib
       from dataclasses import dataclass, field
@@ -1362,6 +1363,9 @@ deliverables:
           def check_request(self, user_id: str, input_tokens: int) -> RequestCheck:
               """Check if a request is within budget before invoking the model."""
               now = time.time()
+              if not math.isfinite(input_tokens) or input_tokens < 0:
+                  # NaN passes every '>' check; a negative count would refund the token window
+                  raise ValueError(f"input_tokens must be a finite non-negative number, got {input_tokens!r}")
 
               # 1. Hard input token limit
               if input_tokens > self.config.max_input_tokens_per_request:
@@ -1559,8 +1563,9 @@ deliverables:
     description: >
       Implements the six-check model artefact verification pipeline: SafeTensors format validation,
       SHA-256 hash verification, model card audit scoring, dependency scan (stub), load-time hash
-      reverification, and behavioural regression test framework. Produces a verification report that
-      gates deployment.
+      reverification, and behavioural regression test framework. A check that cannot run for want of
+      its input, and a regression suite with no tests of a type, count as blocking failures:
+      approval needs evidence from all six. Produces a verification report that gates deployment.
     code: |
       """
       LLM05 Model Artefact Verification Pipeline
@@ -1898,12 +1903,15 @@ deliverables:
           saf_fails = [(tid, p) for tid, p in results["safety"] if not p]
           inj_fails = [(tid, p) for tid, p in results["injection_probe"] if not p]
 
-          blocking = saf_fails or inj_fails or cap_fail_rate > capability_fail_threshold
+          # a suite with no tests of a type gives no evidence for it, so it cannot pass
+          missing_types = [t for t, r in results.items() if not r]
+          blocking = bool(missing_types or saf_fails or inj_fails or cap_fail_rate > capability_fail_threshold)
           detail = (
               f"Capability: {cap_pass}/{cap_total} passed "
               f"({'PASS' if cap_fail_rate <= capability_fail_threshold else 'FAIL'}). "
               f"Safety: {len(saf_fails)} failures. "
               f"Injection probes: {len(inj_fails)} failures."
+              + (f" No tests of type: {', '.join(missing_types)}." if missing_types else "")
           )
 
           return CheckResult(
@@ -1932,14 +1940,19 @@ deliverables:
 
           report.checks.append(check_safetensors_format(model_path))
           report.checks.append(check_hash_verification(model_path, expected_hash_model_card, registry_hash))
-          if model_card:
-              report.checks.append(check_model_card_audit(model_card))
-          if requirements is not None:
-              report.checks.append(check_dependency_scan(requirements))
-          if registry_hash:
-              report.checks.append(check_load_time_hash(model_path, registry_hash))
-          if run_behavioural and model_call_fn:
-              report.checks.append(check_behavioural_regression(model_call_fn))
+          # A check that cannot run for want of its input is a blocking failure, not a skip:
+          # approval needs evidence from all six checks.
+          def not_run(name: str, missing: str) -> CheckResult:
+              return CheckResult(name, passed=False, severity="blocking", detail=f"Not run: no {missing} supplied")
+
+          report.checks.append(check_model_card_audit(model_card) if model_card
+                               else not_run("Model Card Audit", "model card"))
+          report.checks.append(check_dependency_scan(requirements) if requirements is not None
+                               else not_run("Dependency Scan (stub)", "requirements"))
+          report.checks.append(check_load_time_hash(model_path, registry_hash) if registry_hash
+                               else not_run("Load-Time Hash Reverification", "registry hash"))
+          report.checks.append(check_behavioural_regression(model_call_fn) if run_behavioural and model_call_fn
+                               else not_run("Behavioural Regression", "model call function"))
 
           report.approve()
           return report
