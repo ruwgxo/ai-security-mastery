@@ -370,7 +370,8 @@ deliverables:
       pool the pipeline owns, so a hung detector is marked degraded and the request goes on without
       it. A failed detector returns confidence 0.0, which is how the combination rule distinguishes
       no signal from a clean signal. When no detector gave a signal, the pipeline verdict carries
-      confidence 0.0 too.
+      confidence 0.0 too. The verdict is always the detectors' combined verdict; the failure policy
+      sets the result's action and policy_applied fields and never rewrites the verdict.
     code: |
       # combined_detection_pipeline.py
       # Section 15.07: The Combined Detection Pipeline -- Orchestration
@@ -459,13 +460,21 @@ deliverables:
       class PipelineResult:
           request_id: str
           surface: str
-          verdict: Verdict                    # the combined pipeline verdict
+          verdict: Verdict                    # the combined verdict of the detectors that ran
           score: float                        # the strongest detector score
           confidence: float                   # confidence of the deciding detector
           deciding_detector: Optional[str]    # which detector drove the verdict
           latency_ms: float                   # wall-clock for the whole pipeline
           results: List[DetectorResult] = field(default_factory=list)
           degraded: List[str] = field(default_factory=list)   # detectors that failed/timed out
+          # The failure policy acts on the verdict without rewriting it: action is what the
+          # request gets, policy_applied names the policy when it differs from the verdict.
+          action: Optional[Verdict] = None    # None until set: then it equals the verdict
+          policy_applied: Optional[str] = None
+
+          def __post_init__(self) -> None:
+              if self.action is None:
+                  self.action = self.verdict
 
 
       # --- Configuration ----------------------------------------------------------
@@ -610,12 +619,14 @@ deliverables:
               latency_ms = (time.perf_counter() - start) * 1000.0
 
               # Fail-closed: if a security-critical detector is unavailable we cannot
-              # claim the request is clean, so an ALLOW becomes a FLAG for review.
+              # claim the request is clean, so the action on an ALLOW is a FLAG for review.
+              # The detectors' verdict is kept as it is; the policy is recorded beside it.
+              action, policy = verdict, None
               if degraded and not self._cfg.fail_open and verdict is Verdict.ALLOW:
-                  verdict = Verdict.FLAG
+                  action, policy = Verdict.FLAG, 'fail_closed'
 
               return PipelineResult(ctx.request_id, ctx.surface, verdict, score, conf,
-                                    who, latency_ms, results, degraded)
+                                    who, latency_ms, results, degraded, action, policy)
 
 
       # --- Demonstration detectors ------------------------------------------------
@@ -684,7 +695,7 @@ deliverables:
                            surfaces=('input',), mode=Mode.PARALLEL),
           ])
           r = broken.run(DetectionContext(request_id='degraded', text='SSN 123-45-6789', surface='input'))
-          print(f'\ndegraded case: {r.verdict.value} by={r.deciding_detector} '
+          print(f'\ndegraded case: {r.verdict.value} action={r.action.value} by={r.deciding_detector} '
                 f'degraded={r.degraded} (pipeline survived a broken detector)')
 
           # Timeout: a hung detector must not hold the request past its deadline.
@@ -1457,7 +1468,9 @@ common_mistakes:
         value: >
           Isolate each detector fault, record the failure as degraded with zero confidence so it
           contributes no signal, and let the pipeline report that its verdict is partial. Under a
-          fail-closed policy an ALLOW with degraded detectors becomes a FLAG for review.
+          fail-closed policy the action on an ALLOW with degraded detectors is a FLAG for review;
+          the detectors' verdict stays ALLOW, and the result records the policy beside it, so the
+          verdict and the policy action are never confused.
   - subject: 'Collapsing the pipeline result to a boolean at the gateway boundary'
     id: mistake_4
     entries:
