@@ -883,17 +883,16 @@ deliverables:
     filename: bias_audit_suite.py
     lang: python
     description: >
-      Three tools: (1) GroupFairnessAuditor: computes demographic parity, equalised odds, and
-      calibration for a binary classifier across two or more groups, from confusion matrix inputs.
-      Reports metric values, violations, four-fifths disparate impact ratios, and adversarial
-      exploitability score. (2) DisparateImpactCalculator: implements the EEOC four-fifths rule
-      adapted for FNR and FPR in security/detection contexts. (3) bias_audit_report: produces a full
-      structured audit report with stage results, exploitation risk rating, and remediation
-      priority.
+      GroupFairnessAuditor: from per-group confusion-matrix counts for a binary classifier across
+      two or more groups, computes demographic parity, equalised odds (TPR, FPR and FNR gaps) and
+      the EEOC four-fifths rule adapted for FNR in detection contexts, with an adversarial
+      exploitability score and an overall risk level; print_audit renders the report. A rate with an
+      empty denominator, such as TPR for a group with no positives, is undefined: the checks that
+      need it are skipped and the group is listed as unmeasurable, never scored as zero.
     code: |
       """
       Group Fairness Audit Suite + Disparate Impact Calculator
-      Demographic parity, equalised odds, calibration, four-fifths rule.
+      Demographic parity, equalised odds, four-fifths rule (adapted for FNR).
       """
 
       import math
@@ -917,30 +916,34 @@ deliverables:
           def total(self) -> int:
               return self.tp + self.fp + self.tn + self.fn
 
+          # A rate with an empty denominator is undefined (None), never 0: a group with no
+          # positives would otherwise show TPR 0 and FNR 0 and read as a large disparity.
           @property
-          def positive_rate(self) -> float:
+          def positive_rate(self) -> Optional[float]:
               """P(Ŷ=1) — demographic parity signal."""
-              return (self.tp + self.fp) / max(1, self.total)
+              return (self.tp + self.fp) / self.total if self.total else None
 
           @property
-          def tpr(self) -> float:
-              return self.tp / max(1, self.tp + self.fn)
+          def tpr(self) -> Optional[float]:
+              return self.tp / (self.tp + self.fn) if self.tp + self.fn else None
 
           @property
-          def fpr(self) -> float:
-              return self.fp / max(1, self.fp + self.tn)
+          def fpr(self) -> Optional[float]:
+              return self.fp / (self.fp + self.tn) if self.fp + self.tn else None
 
           @property
-          def fnr(self) -> float:
-              return self.fn / max(1, self.tp + self.fn)
+          def fnr(self) -> Optional[float]:
+              return self.fn / (self.tp + self.fn) if self.tp + self.fn else None
 
           @property
-          def precision(self) -> float:
-              return self.tp / max(1, self.tp + self.fp)
+          def precision(self) -> Optional[float]:
+              return self.tp / (self.tp + self.fp) if self.tp + self.fp else None
 
           @property
-          def f1(self) -> float:
+          def f1(self) -> Optional[float]:
               p, r = self.precision, self.tpr
+              if p is None or r is None:
+                  return None
               return 2 * p * r / max(1e-9, p + r)
 
 
@@ -963,7 +966,8 @@ deliverables:
 
       def _severity(diff: float, threshold: float) -> str:
           ratio = diff / max(threshold, 1e-9)
-          return ("low" if ratio < 1.0 else
+          # at the threshold is not a violation (checks use diff > threshold), so it is not above "low"
+          return ("low" if ratio <= 1.0 else
                   "medium" if ratio < 2.0 else
                   "high" if ratio < 3.0 else "critical")
 
@@ -987,6 +991,8 @@ deliverables:
               glist = list(self.groups.values())
               for i, ga in enumerate(glist):
                   for gb in glist[i+1:]:
+                      if ga.positive_rate is None or gb.positive_rate is None:
+                          continue  # an empty group cannot be compared
                       diff = abs(ga.positive_rate - gb.positive_rate)
                       viol = FairnessViolation(
                           "demographic_parity", ga.group_id, gb.group_id,
@@ -1007,6 +1013,8 @@ deliverables:
                           ("equalised_odds_fpr", ga.fpr, gb.fpr, self.EO_FPR_THRESHOLD),
                           ("equalised_odds_fnr", ga.fnr, gb.fnr, self.FNR_THRESHOLD),
                       ]:
+                          if va is None or vb is None:
+                              continue  # a group missing that class: the rate is not measurable
                           diff = abs(va - vb)
                           violations.append(FairnessViolation(
                               metric, ga.group_id, gb.group_id, va, vb,
@@ -1026,7 +1034,7 @@ deliverables:
               for i, ga in enumerate(glist):
                   for gb in glist[i+1:]:
                       fnr_a, fnr_b = ga.fnr, gb.fnr
-                      if max(fnr_a, fnr_b) < 1e-9:
+                      if fnr_a is None or fnr_b is None or max(fnr_a, fnr_b) < 1e-9:
                           continue
                       impact_ratio = min(fnr_a, fnr_b) / max(fnr_a, fnr_b)
                       violated = impact_ratio < self.FOUR_FIFTHS_THRESHOLD
@@ -1050,12 +1058,12 @@ deliverables:
               glist = list(self.groups.values())
               if len(glist) < 2:
                   return 0.0
-              fnr_vals = [g.fnr for g in glist]
-              fpr_vals = [g.fpr for g in glist]
-              dr_vals  = [g.positive_rate for g in glist]
-              fnr_range = max(fnr_vals) - min(fnr_vals)
-              fpr_range = max(fpr_vals) - min(fpr_vals)
-              dr_range  = max(dr_vals) - min(dr_vals)
+              def spread(values):
+                  defined = [v for v in values if v is not None]
+                  return max(defined) - min(defined) if len(defined) >= 2 else 0.0
+              fnr_range = spread([g.fnr for g in glist])
+              fpr_range = spread([g.fpr for g in glist])
+              dr_range  = spread([g.positive_rate for g in glist])
               score = 0.5 * min(1.0, fnr_range / 0.20) + \
                       0.3 * min(1.0, fpr_range / 0.10) + \
                       0.2 * min(1.0, dr_range / 0.10)
@@ -1071,6 +1079,9 @@ deliverables:
               critical = [v for v in all_viols if v.severity == "critical" and v.violated]
               return {
                   "groups": list(self.groups.keys()),
+                  # groups lacking positives or negatives: their TPR/FNR or FPR checks were not run
+                  "unmeasurable_groups": [g.group_id for g in self.groups.values()
+                                          if g.tp + g.fn == 0 or g.fp + g.tn == 0],
                   "total_checks": len(all_viols),
                   "violations": n_violated,
                   "critical_violations": len(critical),
@@ -1100,9 +1111,13 @@ deliverables:
 
           # Per-group stats
           print("\nPer-group stats:")
+          if result.get("unmeasurable_groups"):
+              print(f"\nNot measurable (a class is missing): {result['unmeasurable_groups']}")
+          def fmt(v):
+              return "n/a" if v is None else f"{v:.3f}"
           for g in result.get("_groups_raw", []):
-              print(f"  {g.group_id:12s} TPR={g.tpr:.3f}  FPR={g.fpr:.3f}  "
-                    f"FNR={g.fnr:.3f}  Precision={g.precision:.3f}")
+              print(f"  {g.group_id:12s} TPR={fmt(g.tpr)}  FPR={fmt(g.fpr)}  "
+                    f"FNR={fmt(g.fnr)}  Precision={fmt(g.precision)}")
 
 
       if __name__ == "__main__":

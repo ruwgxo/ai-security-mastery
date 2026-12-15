@@ -220,9 +220,39 @@ prose_content:
           bound, no essential breaker open -- and the error budget quantifies how much deviation is
           tolerable before the promise is broken. Alerts map to budget burn, so they fire when
           action is genuinely needed and stay quiet when it is not. The alerting and SLO
-          configuration deliverable for this section encodes these objectives and their budgets, and
-          the dashboard deliverable evaluates alerts against them, so that every alert that reaches
-          a human corresponds to an objective actually at risk.
+          configuration deliverable for this section encodes these objectives, their budgets and the
+          burn-rate rules, and the dashboard deliverable pages only from those rules, so that every
+          page that reaches a human corresponds to an objective actually at risk.
+      - type: prose
+        text: >
+          Burn is measured over recent windows, not over a single snapshot. Every ten seconds the
+          dashboard scores the latest signals against each SLO -- in or out of objective -- and a
+          page needs the burn rate to hold over two windows at once: a long window that proves the
+          burn is sustained, because one bad sample is diluted by it, and a short window that proves
+          it is still happening, so the page clears once the gateway recovers. The rules are the
+          multiwindow, multi-burn-rate set from Google's Site Reliability Workbook: page when the
+          budget burns at 14.4 times its sustainable rate over both the last hour and the last five
+          minutes, or at six times over both the last six hours and the last thirty minutes, and
+          open a ticket, not a page, at one times over three days and six hours. The dashboard's
+          demo runs this against illustrative signals. A single ten-second sample at a P99 of 51
+          milliseconds against the 50-millisecond budget is shown on the latency view as a crossing
+          and pages no one. Ten minutes with the P99 at 54 milliseconds and errors at 1.1% pages
+          after sixty seconds, on both the latency and the availability SLO. After recovery the page
+          holds for 1,790 seconds, until the last bad sample leaves the six-hour rule's
+          thirty-minute window, and the three-day ticket stays open because the ten minutes consumed
+          real budget.
+      - type: prose
+        text: >
+          One condition does not wait for budget. An open essential breaker means a detector the
+          gateway depends on is no longer running, so the gateway has lost detection coverage, not
+          merely slowed down. That pages on the first sample, with its own runbook, because every
+          minute without coverage is a minute in which the attacks that detector exists to catch
+          pass unseen; spending an error budget first would be the wrong trade for a security
+          control. Threshold crossings, by contrast, stay on the dashboard: the latency view still
+          shows a P99 over budget the moment it happens, so an operator who is looking sees it, but
+          a crossing on its own is never a page. A missing value is not a healthy one: a snapshot
+          whose P99 or error rate is absent counts as out of objective and burns budget, and the
+          dashboard says the value is missing.
   - heading: 'Runbooks: From Alert to Action'
     id: part_5
     blocks:
@@ -362,22 +392,30 @@ deliverables:
     lang: python
     description: >
       Renders the four production views -- gateway health, detection rates, latency, and cost --
-      from a signal snapshot fed by the Section 14.08 observability stack, and evaluates SLO-driven
-      alerts each paired with a runbook reference, demonstrating a healthy gateway and a degraded
-      one where the alerts fire with their runbooks.
+      from a signal snapshot fed by the Section 14.08 observability stack, shows the snapshot's
+      threshold crossings on the views without paging on them, and evaluates alerts each paired with
+      a runbook reference: BurnEvaluator keeps ten-second in/out-of-objective samples per SLO and
+      pages only when a burn-rate rule holds over both its long and short window, while an open
+      essential breaker (lost detector coverage) pages at once. The demo covers a healthy gateway,
+      an isolated spike, sustained burn and recovery, and lost coverage.
     notes: >
       Python 3.12, single quotes throughout per book convention, standard-library enum and
-      dataclasses only, renders the four views and the SLO-driven alerts for a healthy and a
-      degraded scenario.
+      dataclasses only, imports the SLOs and burn-rate rules from alerting_slo_config.py, renders
+      the four views with threshold crossings and alerts for four scenarios, and checks that an
+      isolated spike pages no one, sustained burn pages and clears after recovery, and lost coverage
+      pages on the first sample.
     code: |
       # production_monitoring_dashboard.py
       # Section 14.09: The Production Monitoring Dashboard
       # 20260121 | AI Security Mastery -- Chapter 14 by Raghav Dinesh
       # Single quotes throughout per book convention
 
+      from collections import deque
       from dataclasses import dataclass, field
       from enum import Enum
       from typing import Dict, List, Optional
+
+      from alerting_slo_config import BURN_RULES, BurnRule, SLOS as SLO_CONFIGS, allowed_bad_fraction, window_burn
 
 
       class AlertLevel(Enum):
@@ -423,28 +461,77 @@ deliverables:
           runbook: str
 
 
-      def evaluate_alerts(s: GatewaySignals) -> List[Alert]:
-          '''Turn signals into SLO-driven alerts. Alerts map to objectives, not raw thresholds,
-          so an alert means an objective is at risk -- which is what makes it worth paging on.
-          Each alert carries the runbook step so it is actionable, not merely informative.
-          '''
+      # --- Paging comes from budget burn, not from the snapshot ---------------------
+      # Each evaluation interval (SAMPLE_SECONDS) the latest snapshot is scored against
+      # the burned SLOs -- in or out of objective -- and the burn evaluator keeps that
+      # history. A latency or availability page needs the burn-rate rules of
+      # alerting_slo_config to hold over both a long and a short window, so a single
+      # crossing is shown on the dashboard but pages no one, sustained burn pages, and
+      # the page clears once the short window has recovered. Loss of detector coverage
+      # (an essential breaker open) is different: the gateway is no longer detecting,
+      # and that pages on the first sample, with no budget to spend first.
+
+      SAMPLE_SECONDS = 10
+
+      BURNED_SLOS = {   # SLO name -> predicate for a sample out of objective
+          # Written as 'not within objective' so a missing value (NaN) counts as out of objective.
+          'Latency SLO': lambda s: not s.inline_p99_ms <= s.latency_budget_ms,
+          'Availability SLO': lambda s: not s.error_rate <= 0.005,
+      }
+
+
+      class BurnEvaluator:
+          '''Keeps per-SLO in/out-of-objective samples and computes burn over windows.'''
+
+          def __init__(self, rules: List[BurnRule] = BURN_RULES, sample_seconds: int = SAMPLE_SECONDS) -> None:
+              self.rules = rules
+              self.per_min = 60 // sample_seconds
+              keep = max(r.long_minutes for r in rules) * self.per_min
+              self.bad: Dict[str, deque] = {n: deque(maxlen=keep) for n in BURNED_SLOS}
+              self.allowed = {c.name: allowed_bad_fraction(c) for c in SLO_CONFIGS if c.name in BURNED_SLOS}
+
+          def observe(self, s: GatewaySignals) -> None:
+              for name, out_of_objective in BURNED_SLOS.items():
+                  self.bad[name].append(bool(out_of_objective(s)))
+
+          def burn(self, slo: str, minutes: int) -> float:
+              n = minutes * self.per_min
+              recent = list(self.bad[slo])[-n:]
+              return window_burn(sum(recent), n, self.allowed[slo])
+
+          def firing(self, slo: str) -> Optional[BurnRule]:
+              '''The first page rule that fires, else the first ticket rule, else None.'''
+              hits = [r for r in self.rules
+                      if self.burn(slo, r.long_minutes) >= r.burn_rate and self.burn(slo, r.short_minutes) >= r.burn_rate]
+              pages = [r for r in hits if r.action == 'page']
+              return (pages or hits or [None])[0]
+
+
+      RUNBOOKS = {
+          'Latency SLO': 'RUNBOOK-LAT: check saturation and slow detectors; scale inline tier',
+          'Availability SLO': 'RUNBOOK-ERR: identify failing detector via error-rate-by-detector; check breakers',
+      }
+
+
+      def evaluate_alerts(s: GatewaySignals, burn: BurnEvaluator) -> List[Alert]:
+          '''Alerts for the current interval: pages from budget burn and from lost detector
+          coverage, warnings that page no one, each with its runbook step. Threshold
+          crossings on this snapshot are not alerts; threshold_crossings() shows them.'''
           alerts: List[Alert] = []
-          if s.inline_p99_ms > s.latency_budget_ms:
-              alerts.append(Alert('Latency', AlertLevel.PAGE,
-                                  f'inline P99 {s.inline_p99_ms:.0f}ms over budget {s.latency_budget_ms:.0f}ms',
-                                  'RUNBOOK-LAT: check saturation and slow detectors; scale inline tier'))
-          elif s.inline_p99_ms > 0.9 * s.latency_budget_ms:
-              alerts.append(Alert('Latency', AlertLevel.WARN,
-                                  f'inline P99 {s.inline_p99_ms:.0f}ms within 10% of budget',
-                                  'RUNBOOK-LAT: watch trend; pre-emptive scale if traffic rising'))
-          if s.error_rate > 0.005:
-              alerts.append(Alert('Gateway health', AlertLevel.PAGE,
-                                  f'error rate {s.error_rate:.2%} over 0.5% SLO',
-                                  'RUNBOOK-ERR: identify failing detector via error-rate-by-detector; check breakers'))
           if s.open_breakers > 0:
               alerts.append(Alert('Gateway health', AlertLevel.PAGE,
-                                  f'{s.open_breakers} essential breaker(s) open -- degraded detection',
+                                  f'{s.open_breakers} essential breaker(s) open -- detection coverage lost',
                                   'RUNBOOK-BRK: confirm degraded-mode essential path; investigate detector dependency'))
+          for slo in BURNED_SLOS:
+              rule = burn.firing(slo)
+              if rule is None:
+                  continue
+              level = AlertLevel.PAGE if rule.action == 'page' else AlertLevel.WARN
+              alerts.append(Alert('Latency' if slo == 'Latency SLO' else 'Gateway health', level,
+                                  f'{slo} budget burning {burn.burn(slo, rule.long_minutes):.1f}x over '
+                                  f'{rule.long_minutes} min and {burn.burn(slo, rule.short_minutes):.1f}x over '
+                                  f'{rule.short_minutes} min ({rule.action} rule {rule.burn_rate:g}x)',
+                                  RUNBOOKS[slo]))
           if s.saturation_pct > 85.0:
               alerts.append(Alert('Gateway health', AlertLevel.WARN,
                                   f'saturation {s.saturation_pct:.0f}% -- shedding likely soon',
@@ -454,7 +541,28 @@ deliverables:
           return alerts
 
 
-      def render_dashboard(s: GatewaySignals) -> None:
+      def threshold_crossings(s: GatewaySignals) -> List[str]:
+          '''Raw crossings on the current snapshot. Shown on the dashboard views so an
+          operator sees them, never paged on their own.'''
+          out = []
+          if s.inline_p99_ms != s.inline_p99_ms:
+              out.append('Latency: inline P99 missing from this snapshot')
+          elif s.inline_p99_ms > s.latency_budget_ms:
+              out.append(f'Latency: inline P99 {s.inline_p99_ms:.0f}ms over the {s.latency_budget_ms:.0f}ms budget now')
+          elif s.inline_p99_ms > 0.9 * s.latency_budget_ms:
+              out.append(f'Latency: inline P99 {s.inline_p99_ms:.0f}ms within 10% of budget')
+          if s.error_rate != s.error_rate:
+              out.append('Gateway health: error rate missing from this snapshot')
+          elif s.error_rate > 0.005:
+              out.append(f'Gateway health: error rate {s.error_rate:.2%} over 0.5% now')
+          return out
+
+
+      def pages(alerts: List[Alert]) -> List[Alert]:
+          return [a for a in alerts if a.level is AlertLevel.PAGE]
+
+
+      def render_dashboard(s: GatewaySignals, burn: BurnEvaluator) -> None:
           print('=' * 84)
           print('PRODUCTION MONITORING DASHBOARD')
           print('The operational interface for the security and platform teams')
@@ -480,10 +588,16 @@ deliverables:
           print(f'  Cost/million req: ${s.cost_per_million_usd:.2f}   (optimisation is Section 14.10)')
 
           print()
+          print()
+          print('THRESHOLD CROSSINGS (shown, not paged)')
+          for c in threshold_crossings(s) or ['none']:
+              print(f'  {c}')
+
+          print()
           print('=' * 84)
-          print('ALERTS (SLO-driven, each with a runbook)')
+          print('ALERTS (budget burn and coverage loss page; each with a runbook)')
           print('=' * 84)
-          for a in evaluate_alerts(s):
+          for a in evaluate_alerts(s, burn):
               print(f'  [{a.level.value.upper():<4}] {a.view}: {a.message}')
               if a.level is not AlertLevel.OK:
                   print(f'         -> {a.runbook}')
@@ -494,17 +608,67 @@ deliverables:
               inline_p99_ms=38.0, latency_budget_ms=50.0, requests_per_sec=18000.0,
               error_rate=0.002, fail_closed_rate=0.001, saturation_pct=62.0,
               detection_rate=0.017, open_breakers=0, cost_per_million_usd=4.20)
+          spike = GatewaySignals(**{**healthy.__dict__, 'inline_p99_ms': 51.0})
           degraded = GatewaySignals(
               inline_p99_ms=54.0, latency_budget_ms=50.0, requests_per_sec=26000.0,
               error_rate=0.011, fail_closed_rate=0.009, saturation_pct=91.0,
-              detection_rate=0.024, open_breakers=1, cost_per_million_usd=5.80)
-          print('Signal values in both scenarios are illustrative inputs, not measurements.')
+              detection_rate=0.024, open_breakers=0, cost_per_million_usd=5.80)
+          breaker = GatewaySignals(**{**healthy.__dict__, 'open_breakers': 1})
+          print('Signal values are illustrative inputs, not measurements; one sample every '
+                f'{SAMPLE_SECONDS}s.')
+
+          def warmed() -> BurnEvaluator:
+              b = BurnEvaluator()
+              for _ in range(6 * 60 * b.per_min):        # six healthy hours of history
+                  b.observe(healthy)
+              return b
+
           print()
           print('SCENARIO A: HEALTHY GATEWAY')
-          render_dashboard(healthy)
+          b = warmed()
+          render_dashboard(healthy, b)
+          assert not pages(evaluate_alerts(healthy, b))
+
           print()
-          print('SCENARIO B: DEGRADED GATEWAY (alerts fire with runbooks)')
-          render_dashboard(degraded)
+          print('SCENARIO B: ISOLATED SPIKE (one sample at P99 51ms against the 50ms budget)')
+          b = warmed()
+          b.observe(spike)
+          render_dashboard(spike, b)
+          assert threshold_crossings(spike) and not pages(evaluate_alerts(spike, b))
+
+          print()
+          print('SCENARIO C: SUSTAINED BURN, THEN RECOVERY (degraded for 10 minutes)')
+          b = warmed()
+          first_page = None
+          for i in range(10 * b.per_min):
+              b.observe(degraded)
+              if first_page is None and pages(evaluate_alerts(degraded, b)):
+                  first_page = i + 1
+          render_dashboard(degraded, b)
+          assert first_page is not None
+          print(f'  first page after {first_page} degraded samples ({first_page * SAMPLE_SECONDS}s)')
+          cleared = None
+          for i in range(60 * b.per_min):
+              b.observe(healthy)
+              if not pages(evaluate_alerts(healthy, b)):
+                  cleared = i + 1
+                  break
+          # The page holds until no page rule's short window still burns: at most the
+          # longest page short window (30 min) after the last bad sample.
+          longest_short = max(r.short_minutes for r in b.rules if r.action == 'page')
+          assert cleared is not None and cleared <= longest_short * b.per_min
+          after = evaluate_alerts(healthy, b)
+          print(f'  page cleared {cleared * SAMPLE_SECONDS}s after recovery; still open: '
+                f'{[a.level.value + " " + a.message for a in after if a.level is not AlertLevel.OK] or "nothing"}')
+
+          print()
+          print('SCENARIO D: DETECTOR COVERAGE LOST (an essential breaker opens)')
+          b = warmed()
+          b.observe(breaker)
+          render_dashboard(breaker, b)
+          assert pages(evaluate_alerts(breaker, b))           # first sample: no budget to burn first
+          print()
+          print('dashboard: spike shown not paged, sustained burn paged and cleared, coverage loss paged: ok')
 
 
       if __name__ == '__main__':
@@ -628,12 +792,14 @@ deliverables:
     lang: python
     description: >
       Defines the service level objectives for the detection gateway -- latency, availability, and
-      detection-integrity -- with their targets and windows, and the error budgets that alerting
-      burns against, so alerts fire on budget burn rather than on every threshold crossing and alert
-      fatigue is avoided.
+      detection-integrity -- with their targets and windows, the error budgets that alerting burns
+      against, and the multiwindow burn-rate rules (from Google's Site Reliability Workbook) that
+      decide when a burn pages, so alerts fire on budget burn rather than on every threshold
+      crossing and alert fatigue is avoided.
     notes: >
       Python 3.12, single quotes throughout per book convention, no external dependencies, prints
-      the SLOs and their error budgets with the budget burned, the burn rate, and its state.
+      the SLOs and their error budgets with the budget burned, the whole-window burn rate, and its
+      state (fast or slow burn, exhausted), then the burn-rate rules the dashboard pages on.
     code: |
       # alerting_slo_config.py
       # Section 14.09: Alerting and SLO/Error-Budget Configuration
@@ -686,6 +852,58 @@ deliverables:
           SLOConfig('Detection-integrity SLO', 99.9, 28, 'no essential breaker open'),
       ]
 
+
+      # --- Burn-rate paging rules --------------------------------------------------
+      # Paging reads the burn rate over a recent lookback, not the snapshot value. A rule
+      # fires only when BOTH its long and its short window burn at least at its rate:
+      # the long window proves the burn is sustained (an isolated spike is diluted by
+      # it), and the short window proves it is still happening (so the page clears
+      # soon after recovery). The three rules are the multiwindow, multi-burn-rate
+      # set in Google's Site Reliability Workbook (chapter 'Alerting on SLOs'):
+      # 2% of a 30-day budget in an hour, 5% in six hours, 10% in three days.
+      @dataclass
+      class BurnRule:
+          action: str                # 'page' or 'ticket'
+          long_minutes: int
+          short_minutes: int
+          burn_rate: float
+
+
+      BURN_RULES: List[BurnRule] = [
+          BurnRule('page', 60, 5, 14.4),
+          BurnRule('page', 360, 30, 6.0),
+          BurnRule('ticket', 4320, 360, 1.0),
+      ]
+
+
+      def allowed_bad_fraction(slo: SLOConfig) -> float:
+          return 1.0 - slo.target_pct / 100.0
+
+
+      def window_burn(bad_samples: int, window_samples: int, allowed_bad: float) -> float:
+          '''Burn rate over one lookback window: the share of the window's samples out of
+          objective, divided by the share the SLO allows. A sample not yet observed counts
+          as in objective, so a lone bad sample just after start-up is not read as a full
+          window of burn.'''
+          if window_samples <= 0 or allowed_bad <= 0:
+              raise ValueError('window and allowed bad fraction must be positive')
+          return (bad_samples / window_samples) / allowed_bad
+
+
+      def budget_state(b: 'ErrorBudget') -> str:
+          '''State of a whole-window budget: the slow view, for the budget report and tickets.'''
+          burned, rate = b.budget_burned_pct(), b.burn_rate()
+          if burned != burned or rate != rate:
+              return 'NO DATA'       # a missing measurement is not a healthy budget
+          if burned >= 100:
+              return 'EXHAUSTED'
+          if rate >= 2.0:
+              return 'FAST BURN'     # the budget is gone well before the window ends
+          if rate > 1.0:
+              return 'SLOW BURN'     # on pace to run out before the window ends
+          return 'OK'                # spending no faster than the window allows
+
+
       # Illustrative consumption figures, each measured part-way through the 28-day window.
       BUDGETS: List[ErrorBudget] = [
           ErrorBudget('Latency SLO', allowed_bad_fraction=0.001, consumed_fraction=0.0004, elapsed_days=14),
@@ -715,14 +933,7 @@ deliverables:
           for b in budgets:
               burned = b.budget_burned_pct()
               rate = b.burn_rate()
-              if burned >= 100:
-                  state = 'EXHAUSTED'
-              elif rate >= 2.0:
-                  state = 'PAGE'     # fast burn: the budget is gone well before the window ends
-              elif rate > 1.0:
-                  state = 'WARN'     # slow burn: on pace to run out before the window ends
-              else:
-                  state = 'OK'       # spending no faster than the window allows
+              state = budget_state(b)
               print(f'  {b.slo}  (day {b.elapsed_days:g} of {b.window_days})')
               print(f'    allowed bad: {b.allowed_bad_fraction:.4f}   consumed: {b.consumed_fraction:.4f}   '
                     f'burned: {burned:.0f}%   burn rate: {rate:.2f}x [{state}]')
@@ -734,11 +945,22 @@ deliverables:
           print('crosses a line. This is what prevents alert fatigue: a brief blip that stays within')
           print('budget does not page anyone, while sustained burn that threatens the SLO does. An')
           print('alert that fires constantly is ignored, so alerts are tied to budget, not raw values.')
+          print('The budget report above is the slow, whole-window view; pages come from the burn-rate')
+          print('rules below, evaluated over recent windows by production_monitoring_dashboard.py.')
+
+
+      def print_burn_rules(rules: List[BurnRule]) -> None:
+          print()
+          print('BURN-RATE RULES (both windows must burn at the rate; from the Site Reliability Workbook)')
+          for r in rules:
+              print(f'  {r.action:<6}  long {r.long_minutes:>4} min  short {r.short_minutes:>3} min  '
+                    f'burn rate >= {r.burn_rate:g}x')
 
 
       if __name__ == '__main__':
           print_slos(SLOS)
           print_budgets(BUDGETS)
+          print_burn_rules(BURN_RULES)
   - heading: 'On-Call Runbook Template'
     id: deliverable_4
     filename: oncall_runbook_template.py

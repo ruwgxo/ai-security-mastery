@@ -232,7 +232,8 @@ prose_content:
           four independent policy dimensions. Each dimension bounds a different adversary strategy:
           requests per minute bounds rate-limit exhaustion and high-frequency campaigns; tokens per
           minute bounds total compute consumption; cost per hour bounds denial-of-wallet; input
-          tokens per request bounds context padding.
+          tokens per request bounds context padding, and is checked against each request on its own
+          rather than accumulated across requests.
       - type: prose
         text: >
           The extraction-aware calibration distinguishes this rate limiter from
@@ -811,6 +812,7 @@ deliverables:
       # Chapter 9 Section 9.11 -- Adaptive Extraction-Aware Rate Limiter
       # Single quotes throughout per book convention.
 
+      import math
       import time
       from dataclasses import dataclass, field
       from typing import Dict, List, Optional, Tuple
@@ -902,6 +904,12 @@ deliverables:
               Returns the enforcement decision.
               ensemble_score: from query monitor; tightens limits if elevated.
               '''
+              for label, value in (('request_count', request_count), ('token_count', token_count),
+                                   ('cost_usd', cost_usd), ('input_token_count', input_token_count),
+                                   ('ensemble_score', ensemble_score)):
+                  if not math.isfinite(value) or value < 0.0:
+                      # NaN passes every '>' check as allow; a negative amount would refill the bucket.
+                      raise ValueError(f'{label} must be a finite non-negative number, got {value!r}')
               tighten = ensemble_score >= 0.40
               factor = self._policy.tighten_factor if tighten else 1.0
 
@@ -926,7 +934,10 @@ deliverables:
                   effective_hard = dim.hard_limit * factor
                   effective_soft = dim.soft_limit * factor
 
-                  new_level = bucket.level + consumption
+                  # refill_rate 0.0 marks a per-request dimension (input tokens per request):
+                  # it bounds this request alone and never accumulates across requests.
+                  per_request = dim.refill_rate == 0.0
+                  new_level = consumption if per_request else bucket.level + consumption
 
                   if new_level > effective_hard:
                       worst_action = 'reject'
@@ -941,7 +952,7 @@ deliverables:
               if worst_action != 'reject':
                   for dim in self._policy.dimensions:
                       consumption = units_map.get(dim.units, 0.0)
-                      if consumption > 0.0:
+                      if consumption > 0.0 and dim.refill_rate != 0.0:
                           self._get_bucket(user_id, dim).level += consumption
 
               return RateLimitDecision(
@@ -1206,6 +1217,7 @@ deliverables:
       # Chapter 9 Section 9.11 -- Gateway Track 6 Integration
       # Single quotes throughout per book convention.
 
+      import math
       import time
       from dataclasses import dataclass, field
       from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1300,6 +1312,9 @@ deliverables:
                   t0 = time.perf_counter()
                   score = track.score_request(query_text)
                   lat = (time.perf_counter() - t0) * 1000.0
+                  if not math.isfinite(score):
+                      # A NaN would fall through both thresholds to 'allow'.
+                      raise ValueError(f'track {track.track_id} returned a non-finite score: {score!r}')
                   action = ('block' if score >= TRACK_BLOCK_THRESHOLD
                             else 'rate_limit' if score >= TRACK_RATE_LIMIT_THRESHOLD
                             else 'allow')
@@ -1372,9 +1387,9 @@ deliverables:
               decision = gateway.process_request(uid, q)
               trig = decision.triggering_track or 'none'
               print(f'  {decision.final_action.upper():<12} ({decision.total_latency_ms:.1f}ms) trigger={trig} | {q[:50]}')
-  - heading: sigma_rule_generator.py
+  - heading: query_monitor_sigma_rules.py
     id: deliverable_5
-    filename: sigma_rule_generator.py
+    filename: query_monitor_sigma_rules.py
     lang: python
     description: >
       Generates the completed AML.T0040/T0024 Sigma rule from the Chapter 5 stub pattern, populated
@@ -1388,7 +1403,7 @@ deliverables:
       specification (title, status, description, author, date, tags, logsource, detection,
       falsepositives, level).
     code: |
-      # sigma_rule_generator.py
+      # query_monitor_sigma_rules.py
       # Chapter 9 Section 9.11 -- AML.T0040/T0024 Sigma Rule Generator
       # Single quotes throughout per book convention.
 
@@ -2043,8 +2058,8 @@ common_mistakes:
           Version the Sigma rule alongside the query monitor code. When the alert schema changes,
           update the Sigma rule in the same change set. Include Sigma rule firing in the DC-7
           deployment checklist item -- tested on every deployment, not only the initial one. The
-          sigma_rule_generator.py in Deliverable 5 is a code artefact, not a static file; regenerate
-          it from source whenever the alert schema changes.
+          query_monitor_sigma_rules.py in Deliverable 5 is a code artefact, not a static file;
+          regenerate it from source whenever the alert schema changes.
   - subject: >
       Not documenting the privacy implications of cross-user correlation in the deployment's privacy
       impact assessment
@@ -2111,7 +2126,7 @@ next:
 connections:
   cross_chapter_references:
     - ref: 'Chapter 5 Section 5.8: AML Sigma stub pattern'
-      usage: 'Stub populated in sigma_rule_generator.py (Deliverable 5)'
+      usage: 'Stub populated in query_monitor_sigma_rules.py (Deliverable 5)'
     - ref: 'Chapter 6 Section 6.17: production injection classifier (Track 1)'
       usage: 'Gateway architecture extended; Track 6 joins Tracks 1-5 in the parallel ensemble'
     - ref: 'Chapter 7 Section 7.14: jailbreak detection ensemble (Tracks 2-5)'

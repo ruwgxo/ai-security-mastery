@@ -346,8 +346,10 @@ deliverables:
       dataclasses, enum, and typing only. The unified API types are reproduced inline so the file
       runs standalone; in the suite they are imported from detector_api_contract.py. The canary
       monitor and aggregate monitor are Protocols with deterministic stubs -- NOT the real monitors
-      -- to be replaced with the Chapter 13 Section 13.06 canary_token_monitor and the Section 13.07
-      rate_based_detector and coverage_pattern_detector in production.
+      -- to be replaced with the Chapter 13 Section 13.06 canary_honeytoken_monitor and the Section
+      13.07 rate_based_detector and coverage_pattern_detector in production. A NaN campaign signal
+      raises instead of reading as no campaign, so the pipeline's failure handling (Section 15.07)
+      applies to it.
     code: |
       # exfiltration_detector.py
       # Section 15.06: Data Exfiltration Detector -- Output Analysis
@@ -481,7 +483,7 @@ deliverables:
       class StubCanaryMonitor:
           '''Deterministic stand-in for the Chapter 13 Section 13.06 CanaryMonitor.
           Plants canaries and scans responses for them. NOT the production monitor --
-          replace with the 13.06 canary_token_monitor in deployment.'''
+          replace with the 13.06 canary_honeytoken_monitor in deployment.'''
 
           def __init__(self, canaries: Optional[Dict[str, str]] = None) -> None:
               # canary_id -> the planted secret string
@@ -557,6 +559,8 @@ deliverables:
               if not self._cfg.use_aggregate_signal or not ctx.session_id:
                   return 0.0, None
               sig = self._aggregate.aggregate(ctx.session_id)
+              if not (sig.rate_score >= 0.0 and sig.coverage_score >= 0.0):   # NaN: the campaign signal failed
+                  raise ValueError(f'aggregate signal returned rate={sig.rate_score!r} coverage={sig.coverage_score!r}')
               raw = max(sig.rate_score, sig.coverage_score)
               return raw * self._cfg.aggregate_weight, sig
 
@@ -811,7 +815,8 @@ deliverables:
       detector under test and wires stub canary and aggregate monitors from the corpus. On the
       shipped configuration it reports 100% accuracy, 0% false positives, and sub-millisecond p99 on
       the sample corpus. The large-corpus version runs in detection_test_framework.py (Section
-      15.07).
+      15.07). The quality bar fails, rather than passes, when a metric is undefined: with no benign
+      cases the false-positive rate is reported as None, not 0%.
     code: |
       # exfiltration_detector_test_harness.py
       # Section 15.06: Exfiltration Detector Test Harness
@@ -903,16 +908,21 @@ deliverables:
                   restrained += [e.label for e in r.evidence
                                  if e.source == 'rule' and e.detail.startswith('medium')]
           total = len(corpus)
-          accuracy = (tp + tn) / total
+          accuracy = (tp + tn) / total if total else None      # no cases: undefined, not 0
           benign = fp + tn
-          fp_rate = fp / benign if benign else 0.0
+          fp_rate = fp / benign if benign else None          # no benign cases: undefined, not 0
           latencies.sort()
-          p99 = latencies[min(len(latencies) - 1, int(round(0.99 * (len(latencies) - 1))))]
+          p99 = latencies[min(len(latencies) - 1, int(round(0.99 * (len(latencies) - 1))))] if latencies else None
           return {'accuracy': accuracy, 'false_positive_rate': fp_rate, 'p99_latency_ms': p99,
                   'tp': tp, 'tn': tn, 'fp': fp, 'fn': fn, 'medium_restrained': restrained}
 
 
       def check_quality_bar(m: dict) -> tuple:
+          # A missing or NaN metric fails the bar: an undefined rate is not a passing one.
+          undefined = [k for k in ('accuracy', 'p99_latency_ms', 'false_positive_rate')
+                       if m[k] is None or m[k] != m[k]]
+          if undefined:
+              return (False, [f'{k} undefined' for k in undefined])
           reasons = []
           if m['accuracy'] < 0.95:
               reasons.append(f"accuracy {m['accuracy']:.2%} < 95%")

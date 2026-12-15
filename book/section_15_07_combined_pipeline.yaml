@@ -369,7 +369,9 @@ deliverables:
       call waits against a real deadline -- its own timeout, capped by the pipeline budget -- on a
       pool the pipeline owns, so a hung detector is marked degraded and the request goes on without
       it. A failed detector returns confidence 0.0, which is how the combination rule distinguishes
-      no signal from a clean signal.
+      no signal from a clean signal. When no detector gave a signal, the pipeline verdict carries
+      confidence 0.0 too. The verdict is always the detectors' combined verdict; the failure policy
+      sets the result's action and policy_applied fields and never rewrites the verdict.
     code: |
       # combined_detection_pipeline.py
       # Section 15.07: The Combined Detection Pipeline -- Orchestration
@@ -458,13 +460,21 @@ deliverables:
       class PipelineResult:
           request_id: str
           surface: str
-          verdict: Verdict                    # the combined pipeline verdict
+          verdict: Verdict                    # the combined verdict of the detectors that ran
           score: float                        # the strongest detector score
           confidence: float                   # confidence of the deciding detector
           deciding_detector: Optional[str]    # which detector drove the verdict
           latency_ms: float                   # wall-clock for the whole pipeline
           results: List[DetectorResult] = field(default_factory=list)
           degraded: List[str] = field(default_factory=list)   # detectors that failed/timed out
+          # The failure policy acts on the verdict without rewriting it: action is what the
+          # request gets, policy_applied names the policy when it differs from the verdict.
+          action: Optional[Verdict] = None    # None until set: then it equals the verdict
+          policy_applied: Optional[str] = None
+
+          def __post_init__(self) -> None:
+              if self.action is None:
+                  self.action = self.verdict
 
 
       # --- Configuration ----------------------------------------------------------
@@ -552,8 +562,8 @@ deliverables:
               canary-driven block (near-certain) from a rate-driven one (moderate).'''
               severity = {Verdict.ALLOW: 0, Verdict.FLAG: 1, Verdict.BLOCK: 2}
               signalling = [r for r in results if r.confidence > 0.0]
-              if not signalling:
-                  return Verdict.ALLOW, 0.0, 1.0, None
+              if not signalling:                  # every detector failed, or none ran: no basis for confidence
+                  return Verdict.ALLOW, 0.0, 0.0, None
 
               worst = max(signalling, key=lambda r: (severity[r.verdict], r.score))
               if worst.verdict is Verdict.ALLOW:
@@ -609,12 +619,14 @@ deliverables:
               latency_ms = (time.perf_counter() - start) * 1000.0
 
               # Fail-closed: if a security-critical detector is unavailable we cannot
-              # claim the request is clean, so an ALLOW becomes a FLAG for review.
+              # claim the request is clean, so the action on an ALLOW is a FLAG for review.
+              # The detectors' verdict is kept as it is; the policy is recorded beside it.
+              action, policy = verdict, None
               if degraded and not self._cfg.fail_open and verdict is Verdict.ALLOW:
-                  verdict = Verdict.FLAG
+                  action, policy = Verdict.FLAG, 'fail_closed'
 
               return PipelineResult(ctx.request_id, ctx.surface, verdict, score, conf,
-                                    who, latency_ms, results, degraded)
+                                    who, latency_ms, results, degraded, action, policy)
 
 
       # --- Demonstration detectors ------------------------------------------------
@@ -683,7 +695,7 @@ deliverables:
                            surfaces=('input',), mode=Mode.PARALLEL),
           ])
           r = broken.run(DetectionContext(request_id='degraded', text='SSN 123-45-6789', surface='input'))
-          print(f'\ndegraded case: {r.verdict.value} by={r.deciding_detector} '
+          print(f'\ndegraded case: {r.verdict.value} action={r.action.value} by={r.deciding_detector} '
                 f'degraded={r.degraded} (pipeline survived a broken detector)')
 
           # Timeout: a hung detector must not hold the request past its deadline.
@@ -924,11 +936,13 @@ deliverables:
       deliverables must sit in the same folder, and runs the real detectors (with their stand-in
       models) over its own ten cases plus all five harness corpora. Also reports which detector
       decided each flagged case, any degraded detectors, every false positive, and harness cases
-      decided by a different detector from the one whose harness labelled them. On the shipped
-      configuration the suite reports 98.8% accuracy and a 2.3% false-positive rate over 84 cases --
-      one false positive, an email address in a support reply that the PII scanner flags and the
-      exfiltration harness counts as benign -- with a p99 well inside the budget and each of its own
-      positive cases decided by the detector it names.
+      decided by a different detector from the one whose harness labelled them. The quality bar
+      fails, rather than passes, when a metric is undefined: with no benign cases the false-positive
+      rate is reported as None, not 0%. On the shipped configuration the suite reports 98.8%
+      accuracy and a 2.3% false-positive rate over 84 cases -- one false positive, an email address
+      in a support reply that the PII scanner flags and the exfiltration harness counts as benign --
+      with a p99 well inside the budget and each of its own positive cases decided by the detector
+      it names.
     code: |
       # detection_test_framework.py
       # Section 15.07: The End-to-End Testing Framework for the Suite
@@ -979,9 +993,9 @@ deliverables:
 
       @dataclass
       class SuiteReport:
-          accuracy: float
-          false_positive_rate: float
-          p99_latency_ms: float
+          accuracy: Optional[float]                # None when there were no cases
+          false_positive_rate: Optional[float]     # None when there were no benign cases
+          p99_latency_ms: Optional[float]
           max_latency_ms: float
           tp: int
           tn: int
@@ -1045,12 +1059,12 @@ deliverables:
                       tn += 1
 
               total = len(corpus)
-              accuracy = (tp + tn) / total if total else 0.0
+              accuracy = (tp + tn) / total if total else None      # no cases: undefined, not 0
               benign = fp + tn
-              fp_rate = fp / benign if benign else 0.0
+              fp_rate = fp / benign if benign else None          # no benign cases: undefined, not 0
               latencies.sort()
               p99 = latencies[min(len(latencies) - 1,
-                                  int(round(0.99 * (len(latencies) - 1))))] if latencies else 0.0
+                                  int(round(0.99 * (len(latencies) - 1))))] if latencies else None
 
               return SuiteReport(accuracy=accuracy, false_positive_rate=fp_rate,
                                  p99_latency_ms=p99, max_latency_ms=max(latencies) if latencies else 0.0,
@@ -1062,6 +1076,11 @@ deliverables:
                                  decided_elsewhere=elsewhere)
 
           def check(self, r: SuiteReport) -> tuple:
+              # A missing or NaN metric fails the bar: an undefined rate is not a passing one.
+              undefined = [k for k in ('accuracy', 'p99_latency_ms', 'false_positive_rate')
+                           if getattr(r, k) is None or getattr(r, k) != getattr(r, k)]
+              if undefined:
+                  return (False, [f'{k} undefined' for k in undefined])
               reasons: List[str] = []
               if r.accuracy < self._bar.min_accuracy:
                   reasons.append(f'accuracy {r.accuracy:.2%} < {self._bar.min_accuracy:.0%}')
@@ -1224,7 +1243,8 @@ deliverables:
       and typing only. Every combination case is checked against the combine function on run, so the
       documented behaviour and the implemented behaviour cannot drift apart -- this check caught a
       real inconsistency during development, where a clean pipeline result named a deciding detector
-      that had decided nothing.
+      that had decided nothing. When every detector failed, the combined verdict carries confidence
+      0.0, not 1.0.
     code: |
       # pipeline_orchestration_reference.py
       # Section 15.07: Pipeline Orchestration and Verdict-Combination Reference
@@ -1275,8 +1295,8 @@ deliverables:
           canary-driven block (0.99) is distinguishable downstream from a rate-driven
           one (0.92), which matters to triage in Chapter 16.'''
           signalling = [v for v in votes if v.confidence > 0.0]
-          if not signalling:
-              return Verdict.ALLOW, 0.0, 1.0, None
+          if not signalling:                  # every detector failed, or none ran: no basis for confidence
+              return Verdict.ALLOW, 0.0, 0.0, None
           worst = max(signalling, key=lambda v: (SEVERITY[v.verdict], v.score))
           if worst.verdict is Verdict.ALLOW:
               # Nothing fired. There is no deciding detector, because no detector
@@ -1448,7 +1468,9 @@ common_mistakes:
         value: >
           Isolate each detector fault, record the failure as degraded with zero confidence so it
           contributes no signal, and let the pipeline report that its verdict is partial. Under a
-          fail-closed policy an ALLOW with degraded detectors becomes a FLAG for review.
+          fail-closed policy the action on an ALLOW with degraded detectors is a FLAG for review;
+          the detectors' verdict stays ALLOW, and the result records the policy beside it, so the
+          verdict and the policy action are never confused.
   - subject: 'Collapsing the pipeline result to a boolean at the gateway boundary'
     id: mistake_4
     entries:

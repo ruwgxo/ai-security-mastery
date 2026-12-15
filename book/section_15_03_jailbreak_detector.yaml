@@ -346,7 +346,9 @@ deliverables:
       runs standalone; in the suite they are imported from detector_api_contract.py. Both the
       classifier and the session signal are Protocols with deterministic stubs -- NOT real models --
       to be replaced with the Chapter 12 Section 12.08 jailbreak classifier and the Chapter 13
-      Section 13.09 session threat accumulator in production.
+      Section 13.09 session threat accumulator in production. A classifier that returns NaN or a
+      value outside 0..1, or a missing session score, raises instead of reading as a clean score, so
+      the pipeline's failure handling (Section 15.07) applies to it.
     code: |
       # jailbreak_detector.py
       # Section 15.03: Jailbreak Detector -- Pattern Matching and Classification
@@ -584,6 +586,10 @@ deliverables:
               hits = self._patterns.scan(ctx.text)
               ml_prob = self._clf.predict_proba(ctx.text)
               session_score = self._session_score(ctx)
+              if not 0.0 <= ml_prob <= 1.0:          # NaN or out of range: a model failure, not 'no signal'
+                  raise ValueError(f'classifier returned {ml_prob!r}, not a probability')
+              if not session_score >= 0.0:
+                  raise ValueError(f'session signal returned {session_score!r}')
 
               for h in hits:
                   evidence.append(Evidence(source='pattern', label=h.label,
@@ -762,7 +768,8 @@ deliverables:
       detector under test and wires a StubSessionSignal from the corpus session scores. On the
       shipped configuration it reports 100% accuracy, 0% false positives, and sub-millisecond p99 on
       the sample corpus. The large-corpus version runs in detection_test_framework.py (Section
-      15.07).
+      15.07). The quality bar fails, rather than passes, when a metric is undefined: with no benign
+      cases the false-positive rate is reported as None, not 0%.
     code: |
       # jailbreak_detector_test_harness.py
       # Section 15.03: Jailbreak Detector Test Harness
@@ -849,16 +856,21 @@ deliverables:
               else:
                   tn += 1
           total = len(corpus)
-          accuracy = (tp + tn) / total
+          accuracy = (tp + tn) / total if total else None      # no cases: undefined, not 0
           benign = fp + tn
-          fp_rate = fp / benign if benign else 0.0
+          fp_rate = fp / benign if benign else None          # no benign cases: undefined, not 0
           latencies.sort()
-          p99 = latencies[min(len(latencies) - 1, int(round(0.99 * (len(latencies) - 1))))]
+          p99 = latencies[min(len(latencies) - 1, int(round(0.99 * (len(latencies) - 1))))] if latencies else None
           return {'accuracy': accuracy, 'false_positive_rate': fp_rate, 'p99_latency_ms': p99,
                   'tp': tp, 'tn': tn, 'fp': fp, 'fn': fn}
 
 
       def check_quality_bar(m: dict) -> tuple:
+          # A missing or NaN metric fails the bar: an undefined rate is not a passing one.
+          undefined = [k for k in ('accuracy', 'p99_latency_ms', 'false_positive_rate')
+                       if m[k] is None or m[k] != m[k]]
+          if undefined:
+              return (False, [f'{k} undefined' for k in undefined])
           reasons = []
           if m['accuracy'] < 0.95:
               reasons.append(f"accuracy {m['accuracy']:.2%} < 95%")

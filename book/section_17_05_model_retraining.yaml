@@ -319,7 +319,9 @@ deliverables:
       Assembles the three retraining disciplines. evaluate_trigger decides whether to retrain from a
       drift score, accumulated labels, and a cooldown; train_model fits a stubbed threshold
       candidate from the curated training view; validate_candidate checks the candidate against the
-      quality bar and the incumbent on the true imbalanced evaluation set; ModelRegistry promotes a
+      quality bar and the incumbent on the true imbalanced evaluation set, failing it when the
+      evaluation set has no attacks or no benign samples because recall or FPR is then undefined (a
+      missing drift score likewise falls back to the label-count trigger); ModelRegistry promotes a
       validated candidate as a new version and can roll back; ModelRetrainer wires trigger -> train
       -> validate -> promote so a candidate that fails validation never reaches production.
     notes: >
@@ -405,10 +407,13 @@ deliverables:
           retrain -- so a noisy drift signal cannot cause thrashing.'''
           if state.cycles_since_retrain < cfg.cooldown_cycles:
               return TriggerDecision(False, f'cooldown ({state.cycles_since_retrain}/{cfg.cooldown_cycles} cycles)')
-          if drift_score >= cfg.drift_threshold:
+          drift_known = drift_score == drift_score                   # NaN: the drift signal is missing
+          if drift_known and drift_score >= cfg.drift_threshold:
               return TriggerDecision(True, f'drift {drift_score:.3f} >= {cfg.drift_threshold}')
           if state.new_labels_since_retrain >= cfg.min_new_labels:
               return TriggerDecision(True, f'{state.new_labels_since_retrain} new labels >= {cfg.min_new_labels}')
+          if not drift_known:
+              return TriggerDecision(False, 'drift score missing, insufficient new labels')
           return TriggerDecision(False, 'no drift, insufficient new labels')
 
 
@@ -469,13 +474,13 @@ deliverables:
       @dataclass
       class ValidationResult:
           passed: bool
-          recall: float
-          fpr: float
-          precision: float
+          recall: Optional[float]                  # None when the eval set gives it no denominator
+          fpr: Optional[float]
+          precision: Optional[float]
           reasons: List[str] = field(default_factory=list)
 
 
-      def _evaluate(model: DetectorModel, eval_set: List[Example]) -> Dict[str, float]:
+      def _evaluate(model: DetectorModel, eval_set: List[Example]) -> Dict[str, Optional[float]]:
           tp = fp = tn = fn = 0
           for e in eval_set:
               pred = model.predict_is_attack(e)
@@ -483,9 +488,11 @@ deliverables:
               elif e.is_attack and not pred: fn += 1
               elif not e.is_attack and pred: fp += 1
               else: tn += 1
-          recall = tp / (tp + fn) if (tp + fn) else 0.0
-          fpr = fp / (fp + tn) if (fp + tn) else 0.0
-          precision = tp / (tp + fp) if (tp + fp) else 0.0
+          # A rate with no denominator is undefined (None), never 0: an eval set with no
+          # benign examples has no FPR, and 0.0 would read as a perfect one.
+          recall = tp / (tp + fn) if (tp + fn) else None
+          fpr = fp / (fp + tn) if (fp + tn) else None
+          precision = tp / (tp + fp) if (tp + fp) else None
           return {'recall': recall, 'fpr': fpr, 'precision': precision}
 
 
@@ -495,7 +502,11 @@ deliverables:
           candidate that clears the bar but regresses recall versus the incumbent is
           rejected -- retraining must not go backwards.'''
           m = _evaluate(candidate, eval_set)
-          reasons: List[str] = []
+          reasons: List[str] = [f'{k} undefined (no {d} in the eval set)' for k, d in
+                                (('recall', 'attacks'), ('fpr', 'benign examples'), ('precision', 'alerts'))
+                                if m[k] is None]
+          if reasons:
+              return ValidationResult(False, m['recall'], m['fpr'], m['precision'], reasons)
           if m['recall'] < bar.min_recall:
               reasons.append(f'recall {m["recall"]:.3f} < {bar.min_recall}')
           if m['fpr'] > bar.max_fpr:
@@ -603,7 +614,8 @@ deliverables:
                       'threshold': candidate.threshold,
                       'validation_passed': result.passed, 'promoted': promoted,
                       'recall': result.recall, 'fpr': result.fpr, 'precision': result.precision,
-                      'incumbent_recall': round(incumbent['recall'], 4) if incumbent else None,
+                      'incumbent_recall': (round(incumbent['recall'], 4)
+                                           if incumbent and incumbent['recall'] is not None else None),
                       'reasons': result.reasons}
 
 
