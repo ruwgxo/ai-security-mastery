@@ -362,8 +362,10 @@ prose_content:
         text: >
           The drift monitoring dashboard collects these three metrics at daily intervals. The
           dashboard outputs a weekly classifier health report and triggers an alert when any metric
-          exceeds its drift threshold. Retraining cadence: typically quarterly for stable
-          deployments, monthly for deployments facing active adversarial pressure.
+          exceeds its drift threshold. A week with no labelled injections, or no scored benign
+          traffic, reports insufficient data rather than a zero rate: an empty denominator is not
+          evidence of degradation. Retraining cadence: typically quarterly for stable deployments,
+          monthly for deployments facing active adversarial pressure.
       - type: callout
         variant: note
         title: 'Key Point'
@@ -1473,12 +1475,12 @@ deliverables:
       @dataclass
       class DriftReport:
           period: str
-          benign_score_mean: float
-          benign_score_stdev: float
-          benign_score_p95: float
-          injection_detection_rate: float
+          benign_score_mean: Optional[float]           # None: no benign traffic scored this period
+          benign_score_stdev: Optional[float]
+          benign_score_p95: Optional[float]
+          injection_detection_rate: Optional[float]    # None: no labelled injections this period
           novel_pattern_count: int
-          false_positive_override_rate: float
+          false_positive_override_rate: Optional[float]  # None: nothing was flagged
           score_distribution_drift: bool
           detection_rate_degraded: bool
           fp_rate_elevated: bool
@@ -1497,25 +1499,27 @@ deliverables:
           detection_rate_floor: float = 0.85,
           fp_override_ceiling: float = 0.05,
       ) -> DriftReport:
-          if not benign_scores:
-              benign_scores = [0.0]
-          if not injection_scores:
-              injection_scores = [0.0]
+          if not all(math.isfinite(s) for s in list(benign_scores) + list(injection_scores)):
+              raise ValueError("classifier scores must be finite")
+          # A rate with no denominator is undefined (None), never 0: an empty week of labelled
+          # injections would otherwise read as a 0% detection rate and demand a retrain.
+          if benign_scores:
+              benign_mean = round(statistics.mean(benign_scores), 4)
+              benign_stdev = round(statistics.stdev(benign_scores) if len(benign_scores) > 1 else 0.0, 4)
+              sorted_b = sorted(benign_scores)
+              benign_p95 = round(sorted_b[max(0, math.ceil(0.95 * len(sorted_b)) - 1)], 4)
+          else:
+              benign_mean = benign_stdev = benign_p95 = None
 
-          benign_mean = round(statistics.mean(benign_scores), 4)
-          benign_stdev = round(statistics.stdev(benign_scores) if len(benign_scores) > 1 else 0.0, 4)
-          sorted_b = sorted(benign_scores)
-          benign_p95 = round(sorted_b[max(0, math.ceil(0.95 * len(sorted_b)) - 1)], 4)
-
-          detection_rate = round(
-              sum(1 for s in injection_scores if s >= 0.30) / max(len(injection_scores), 1),
-              4
+          detection_rate = (
+              round(sum(1 for s in injection_scores if s >= 0.30) / len(injection_scores), 4)
+              if injection_scores else None
           )
-          fp_override_rate = round(override_count / max(flagged_count, 1), 4)
+          fp_override_rate = round(override_count / flagged_count, 4) if flagged_count else None
 
-          dist_drift = benign_p95 > baseline_benign_p95 * 1.20
-          rate_degraded = detection_rate < detection_rate_floor
-          fp_elevated = fp_override_rate > fp_override_ceiling
+          dist_drift = benign_p95 is not None and benign_p95 > baseline_benign_p95 * 1.20
+          rate_degraded = detection_rate is not None and detection_rate < detection_rate_floor
+          fp_elevated = fp_override_rate is not None and fp_override_rate > fp_override_ceiling
 
           if rate_degraded or fp_elevated:
               status = "RETRAIN_REQUIRED"
@@ -1523,6 +1527,11 @@ deliverables:
           elif dist_drift or novel_unmatched_count > 20:
               status = "REVIEW_RECOMMENDED"
               rec = f"Score distribution shifted or {novel_unmatched_count} novel patterns. Review and consider retraining."
+          elif detection_rate is None or benign_p95 is None:
+              status = "INSUFFICIENT_DATA"
+              rec = ("No labelled injections this period: detection rate not measured."
+                     if detection_rate is None else
+                     "No benign traffic scored this period: score distribution not measured.")
           else:
               status = "HEALTHY"
               rec = "Classifier operating within expected parameters."
@@ -1547,11 +1556,14 @@ deliverables:
           print(f"\n{'='*68}")
           print(f"CLASSIFIER DRIFT REPORT: {report.period} [{report.overall_status}]")
           print("=" * 68)
+          def fmt(v, spec):
+              return "n/a" if v is None else format(v, spec)
           print(f"  Benign score mean/stdev/P95 : "
-                f"{report.benign_score_mean:.4f} / {report.benign_score_stdev:.4f} / {report.benign_score_p95:.4f}")
-          print(f"  Injection detection rate     : {report.injection_detection_rate:.2%}")
+                f"{fmt(report.benign_score_mean, '.4f')} / {fmt(report.benign_score_stdev, '.4f')} / "
+                f"{fmt(report.benign_score_p95, '.4f')}")
+          print(f"  Injection detection rate     : {fmt(report.injection_detection_rate, '.2%')}")
           print(f"  Novel unmatched patterns     : {report.novel_pattern_count}")
-          print(f"  FP override rate             : {report.false_positive_override_rate:.2%}")
+          print(f"  FP override rate             : {fmt(report.false_positive_override_rate, '.2%')}")
           print()
           signals = []
           if report.score_distribution_drift:
