@@ -6,7 +6,7 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![DOI](https://zenodo.org/badge/1125137519.svg)](https://doi.org/10.5281/zenodo.22131915)
 
-**Status:** v1.1 — 18 chapters, 270 sections; v1 content complete. v2.0 in progress (see [Roadmap](#roadmap--v20)).
+**Status:** v1.1 — 18 chapters, 270 sections; v1 content complete. v2.0 in progress; for later plans see [Planned](#planned--not-yet-available).
 
 Read online: [ruwgxo.com/book](https://ruwgxo.com/book)
 
@@ -32,7 +32,7 @@ cd ai-security-mastery
 pip install -r requirements.txt
 ```
 
-The book is authored as structured YAML under `book/`. Each chapter has an index (`chapter_NN_index.yaml`) and one file per section (`section_NN_MM_*.yaml`). Every implementation is inline in its section — copy it out and run it.
+The book is authored as structured YAML under `book/`. Each chapter has an index (`chapter_NN_index.yaml`) and one file per section (`section_NN_MM_*.yaml`). Chapters 5–18 carry their code as deliverables inside each section, and Chapters 1–4 as code blocks in the text (some build on earlier blocks in the same section); copy the code out and run it. The code demonstrates each technique under the assumptions its section states — it is not production-ready, and there are no companion notebooks yet (see [Planned](#planned--not-yet-available)).
 
 ---
 
@@ -66,7 +66,9 @@ The book is authored as structured YAML under `book/`. Each chapter has an index
 
 ---
 
-## Roadmap — v2.0
+## Planned — not yet available
+
+These are plans, not part of any release yet.
 
 - **Agentic AI security**: tool-use injection, agent privilege escalation, MCP
   trust boundaries — the attack surface that emerged after v1 shipped
