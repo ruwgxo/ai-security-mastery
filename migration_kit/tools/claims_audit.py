@@ -4,7 +4,8 @@ the reader (added for the reader-facing claims sweep).
 A claim is a sentence of reader-facing text (a prose sentence, a list item, a table cell, a fields value,
 a heading, a description) that contains a figure - a percentage, a latency, a cost, a multiplier, a count
 written 10,000 / 10K / 50+, a metric word with a decimal value, a duration in seconds or minutes - or a
-capability phrase (production-ready, guarantees, catches every, undetectable ...). Code (code blocks and
+capability phrase (production-ready, guarantees, catches every, undetectable ...) that is not negated
+('does not guarantee' claims nothing). Code (code blocks and
 deliverables[].code), identifiers, filenames and section_info metadata are not reader-facing claims here;
 demo output was audited by the chapter demo reviews.
 
@@ -29,6 +30,8 @@ Each claim gets one class:
                 1/e, 2^19). Only through the reviewed file, with the derivation.
   structural    a count of the book's own content (18 chapters, 7 sections, 6 detectors, 25+ runnable
                 implementations) - checked against the book. Only through the reviewed file.
+  no_claim      the pattern matched words that state no figure about the world (a quoted phrase, a title, a
+                version number). Only through the reviewed file.
   neither       none of the above: an unsourced figure stated as fact. The check fails on any neither.
 
 The reviewed file (claims_reviewed.yaml) lists claims read by hand: {file, text, class, note}. text is the
@@ -42,6 +45,9 @@ run_blocks.py OUTDIR/results.json (inorder[stem][].stdout), in any subfolders.
   python3 tools/claims_audit.py check BOOK_DIR REVIEWED.yaml RUNS [OUT.yaml]
                                      classify; print counts by chapter and class and every neither; write the
                                      full table to OUT.yaml; exit 1 on a neither or a stale entry
+  python3 tools/claims_audit.py note FILE...                            put the note sentence once at the start of
+                                     each file (section lead, or a callout first in the overview, or a chapter
+                                     index description); nothing else changes
   python3 tools/claims_audit.py drop-pages BOOK_DIR                     remove every page estimate (section
                                      estimated_pages, index pages, estimated_total_pages, average_pages_per_
                                      section, page_range, estimated_totals.*pages*) by deleting those lines;
@@ -89,6 +95,8 @@ STRONG = re.compile(r"""(?ix)\b(?:outperform\w*|better\s+than|worse\s+than|faste
  succe\w*|in\s+production|real[- ]world|industry|typical\w*|on\s+average|most\s+(?:organi[sz]ations|deployments|companies|teams|
  attacks|models)|studies|research\w*|report(?:s|ed)|observ\w*|measured|benchmark\w*|state[- ]of[- ]the[- ]art|production[- ]ready|
  production[- ]grade|guarantee\w*|bulletproof|foolproof|undetectable|never\s+miss|zero\s+false|cannot\s+be)\b""")
+REALCTX = re.compile(r'(?i)\breal\b|real[- ]world|case stud|incident')   # 'Real-World Examples' labels nothing illustrative
+NEGCAP = re.compile(r"(?i)\b(?:no|not|n't|without|never|nor|cannot|can't|lacks?|isn't|aren't|doesn't|don't)\b[^.;]{0,40}$")
 SENT = re.compile(r'(?<=[.!?])\s+(?=[A-Z(\'"])')
 
 
@@ -109,8 +117,11 @@ def strings(node, ctx, path, out):
                 continue
             strings(v, ctx + here + [k.replace('_', ' ')], f'{path}.{k}', out)
     elif isinstance(node, list):
+        seen = []                    # earlier blocks of the same list: '(an illustrative case ...)' labels what follows
         for i, v in enumerate(node):
-            strings(v, ctx, f'{path}[{i}]', out)
+            strings(v, ctx + seen, f'{path}[{i}]', out)
+            if isinstance(v, dict) and v.get('type') == 'prose' and isinstance(v.get('text'), str):
+                seen = seen + [v['text'][:300]]
     elif isinstance(node, str):
         out.append((path, node, ctx))
     return out
@@ -124,7 +135,8 @@ def claims_in(book):
             sents = SENT.split(norm(text)) if len(text) > 80 else [norm(text)]
             prev = ''
             for s in sents:
-                figs = [m.group(0).strip() for m in FIG.finditer(s)] + [m.group(0) for m in CAP.finditer(s)]
+                figs = [m.group(0).strip() for m in FIG.finditer(s)] + \
+                       [m.group(0) for m in CAP.finditer(s) if not NEGCAP.search(s[:m.start()])]   # 'no guarantee' claims none
                 if figs:
                     yield dict(file=base, path=path, text=s, figures=figs, prev=prev, ctx=ctx)
                 prev = s
@@ -194,7 +206,7 @@ def classify(c, reviewed, nums, noted=frozenset()):
     pool = nums.get((kind, key))
     if pool and measured(c, pool):
         return 'measured', 'stdout', None
-    near = ' '.join([c['text'], c['prev']] + c['ctx'])
+    near = ' '.join([c['text'], c['prev']] + [x for x in c['ctx'] if not REALCTX.search(x)])
     if LABEL.search(near) or LEAD.search(c['text']):
         return 'illustrative', 'label', None
     if (TARGET.search(c['text']) or any(TARGET.search(x) for x in c['ctx'][-3:])) and not STRONG.search(c['text']):
@@ -239,7 +251,7 @@ def check(book, reviewed_path, runs, out=None):
     for r in rows:
         m = re.match(r'(?:section|chapter)_(\d\d)', r['file'])
         by[m.group(1) if m else 'book'][r['cls']] += 1
-    classes = ['measured', 'cited', 'derived', 'structural', 'target', 'illustrative', 'neither']
+    classes = ['measured', 'cited', 'derived', 'structural', 'target', 'illustrative', 'no_claim', 'neither']
     print('chapter\t' + '\t'.join(classes) + '\ttotal')
     tot = collections.Counter()
     for k in sorted(by):
@@ -301,6 +313,72 @@ def strip_pages(node):
     return node
 
 
+NOTE_TEXT = {'section': ('Figures in this section that are neither printed by its own code nor attributed to a named '
+                         'source are illustrative values chosen to show the method, not measurements.'),
+             'index': ('Figures in this chapter index that are neither printed by the chapter\'s code nor attributed '
+                       'to a named source are illustrative values chosen to show the method, not measurements.')}
+
+
+def add_note(path):
+    """Put the note once at the start of a file: appended to the last paragraph of a section lead, else a
+    callout first in the first part of the overview (or of prose_content); for a chapter index, appended to
+    its description (or chapter_overview.purpose). Checks that nothing else changed."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from emit import _wrap, WIDTH
+    lines = open(path).read().split('\n')
+    before = yaml.safe_load('\n'.join(lines))
+    index = os.path.basename(path).startswith('chapter_')
+    text = NOTE_TEXT['index' if index else 'section']
+    if NOTE.search(norm(' '.join(lines))):
+        return 'already'
+    keys = [r'^  description: >$', r'^  purpose: >$'] if index else [r'^lead: >$']
+    at = next((i for k in keys for i, l in enumerate(lines) if re.match(k, l)), None)
+    if at is not None:
+        ind = len(lines[at]) - len(lines[at].lstrip()) + 2
+        k = at + 1
+        while k < len(lines) and (not lines[k].strip() or len(lines[k]) - len(lines[k].lstrip()) >= ind):
+            k += 1
+        while not lines[k - 1].strip():
+            k -= 1
+        start = max([at + 1] + [i + 1 for i in range(at + 1, k) if not lines[i].strip()])   # the last paragraph
+        para = norm(' '.join(lines[start:k])) + ' ' + text
+        lines[start:k] = [' ' * ind + l for l in _wrap(para, WIDTH - ind)]
+        where = lines[at].strip().rstrip(' >:')
+    else:
+        top = next(l for l in lines if l in ('overview:', 'prose_content:'))
+        at = lines.index(top)
+        b = next(i for i in range(at, len(lines)) if lines[i].strip() == 'blocks:')
+        ind = len(lines[b]) - len(lines[b].lstrip()) + 2
+        pad = ' ' * ind
+        block = [pad + '- type: callout', pad + '  variant: note', pad + "  title: 'About the Figures'",
+                 pad + '  text: >'] + [pad + '    ' + l for l in _wrap(text, WIDTH - ind - 4)]
+        lines[b + 1:b + 1] = block
+        where = 'callout in ' + top.rstrip(':')
+    after = yaml.safe_load('\n'.join(lines))
+    if where.startswith('callout'):
+        def drop(n):                                 # remove the inserted callout (the first block list in order)
+            if isinstance(n, dict):
+                if 'blocks' in n:
+                    first = n['blocks'].pop(0)
+                    assert first.get('type') == 'callout' and first['text'].strip() == text, first
+                    return True
+                return any(drop(v) for v in n.values())
+            if isinstance(n, list):
+                return any(drop(v) for v in n)
+            return False
+        assert drop(after[top.rstrip(':')])
+    else:
+        node_a, node_b = (after['section_info'], before['section_info']) if where == 'description' else \
+            (after['chapter_overview'], before['chapter_overview']) if where == 'purpose' else (after, before)
+        key = 'lead' if where == 'lead' else where
+        assert node_a[key] == node_b[key].rstrip('\n') + ' ' + text + '\n', (node_a[key][-200:], node_b[key][-200:])
+        node_a[key] = node_b[key]
+    if after != before:
+        raise SystemExit(f'{path}: adding the note changed something else')
+    open(path, 'w').write('\n'.join(lines))
+    return where
+
+
 if __name__ == '__main__':
     cmd = sys.argv[1:2]
     if cmd == ['list']:
@@ -309,6 +387,9 @@ if __name__ == '__main__':
     elif cmd == ['check']:
         a = sys.argv[2:]
         sys.exit(0 if check(a[0], a[1], a[2], a[3] if len(a) > 3 else None) else 1)
+    elif cmd == ['note']:
+        for f in sys.argv[2:]:
+            print(os.path.basename(f), add_note(f))
     elif cmd == ['drop-pages']:
         drop_pages(sys.argv[2])
     else:
