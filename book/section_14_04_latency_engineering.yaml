@@ -193,8 +193,8 @@ prose_content:
           Allocating the budget reveals a problem: the naive serial sum of the inline detectors
           often exceeds the budget. Add up a signature match, two heuristic passes, an injection
           classifier, a jailbreak classifier, and an output scanner run one after another, and the
-          total can be over fifty milliseconds before any overhead. Run serially, the tier does not
-          fit. The way it fits is by not running serially.
+          total can be over fifty milliseconds before any overhead: 54 with the allocations of this
+          section. Run serially, the tier does not fit. The way it fits is by not running serially.
       - type: prose
         text: >
           Parallel execution is the primary lever. The inline detectors are largely independent --
@@ -205,7 +205,8 @@ prose_content:
           critical path: the critical path is the sum of the serial stages plus the maximum within
           each parallel group, and it is the critical path, not the serial sum, that must fit the
           budget. A tier whose serial sum is fifty-four milliseconds can have a critical path of
-          thirty once the input classifiers run in parallel, and thirty fits with headroom to spare.
+          thirty once the four input detectors run in parallel, and thirty fits the forty-two
+          milliseconds left after overhead with headroom to spare.
       - type: prose
         text: >
           Precomputation and caching are the second lever, and they work by moving cost off the hot
@@ -301,8 +302,9 @@ reference_materials:
     id: table_2
     description: >
       The 50ms tier budget, minus fixed overhead, allocated across the inline detectors with a
-      per-detector share. Cheap checks get a small allocation; the heavy transformer classifiers get
-      the largest. Each detector must fit its allocation.
+      per-detector share, as latency_budget_engine.py holds them. Cheap checks get a small
+      allocation; the heavy transformer classifiers get the largest. Each detector must fit its
+      allocation.
     table:
       columns:
         - Component
@@ -310,12 +312,12 @@ reference_materials:
         - Notes
       rows:
         - ['Fixed overhead', '8ms', 'Network hop, gateway processing, serialisation -- spent before any detector']
-        - ['Signature match', '2ms', 'Cheap exact and pattern match, near-constant time']
-        - ['Heuristic rules', '3ms', 'Small rule set over the request']
-        - ['Injection classifier', '13ms', 'Heaviest inline check; runs in parallel with jailbreak']
-        - ['Jailbreak classifier', '11ms', 'Second input classifier, parallel with injection']
-        - ['Output PII scanner', '7ms', 'Serial post-processing scan of the response']
-        - ['Total critical path', 'Under 50ms', 'Parallel input classifiers cost their slowest member, not the sum']
+        - ['Signature match', '3ms', 'Cheap exact and pattern match, near-constant time; runs in parallel with the other input detectors']
+        - ['Heuristic rules', '5ms', 'Small rule set over the request; parallel']
+        - ['Injection classifier', '18ms', 'Heaviest inline check; parallel, and the slowest member of the group']
+        - ['Jailbreak classifier', '16ms', 'Second input classifier; parallel']
+        - ['Output PII scanner', '12ms', 'Serial post-processing scan of the response']
+        - ['Total critical path', '38ms', '8ms overhead + 18ms for the parallel group (its slowest member, not the sum) + 12ms serial; 12ms under the 50ms budget']
   - heading: 'Latency Optimisation Levers'
     id: table_3
     description: >
@@ -357,7 +359,8 @@ deliverables:
       Allocates the inline latency budget across the detectors and computes the critical path under
       parallel execution, distinguishing the naive serial sum from the critical path so that a tier
       whose serial sum exceeds the budget can still fit once independent detectors run in parallel.
-      Reports whether the tier is within the sub-50ms budget and the headroom.
+      Holds the section's one set of allocations, and reports whether the tier is within the
+      sub-50ms budget after fixed overhead, and the headroom.
     notes: >
       Python 3.12, single quotes throughout per book convention, no external dependencies, prints
       the allocation, the serial sum versus the critical path, and the budget verdict.
@@ -372,6 +375,8 @@ deliverables:
 
 
       BUDGET_MS = 50.0  # Sub-50ms P99 hard constraint from Chapter 11
+      RESERVED_OVERHEAD_MS = 8.0  # network hop, gateway processing, serialisation -- spent before any detector
+      DETECTOR_BUDGET_MS = BUDGET_MS - RESERVED_OVERHEAD_MS
 
 
       @dataclass
@@ -389,6 +394,8 @@ deliverables:
           headroom_ms: float
 
 
+      # The one allocation set of this section: latency_allocation_table.py prints it with its rationale,
+      # and detector_timeout_config.py sets each deadline just above it.
       DETECTORS: List[InlineDetector] = [
           InlineDetector('Signature match', 3.0, 'parallel_group_a'),
           InlineDetector('Heuristic rules', 5.0, 'parallel_group_a'),
@@ -418,13 +425,13 @@ deliverables:
       def build_report(detectors: List[InlineDetector]) -> BudgetReport:
           total = sum(d.allocation_ms for d in detectors)
           cp = critical_path(detectors)
-          return BudgetReport(total, cp, cp <= BUDGET_MS, BUDGET_MS - cp)
+          return BudgetReport(total, cp, cp <= DETECTOR_BUDGET_MS, DETECTOR_BUDGET_MS - cp)
 
 
       def print_report(detectors: List[InlineDetector]) -> None:
           print('=' * 78)
           print('INLINE LATENCY BUDGET ENGINE')
-          print(f'Hard constraint: P99 <= {BUDGET_MS:.0f}ms (Chapter 11)')
+          print(f'Hard constraint: P99 <= {BUDGET_MS:.0f}ms (Chapter 11), of which {RESERVED_OVERHEAD_MS:.0f}ms is fixed overhead')
           print('=' * 78)
           print()
           header = 'Detector'.ljust(24) + 'Alloc (ms)'.ljust(12) + 'Execution'.ljust(20)
@@ -438,9 +445,10 @@ deliverables:
           print(f'Naive serial sum : {r.total_allocation_ms:.1f}ms')
           print(f'Critical path    : {r.critical_path_ms:.1f}ms (parallel groups cost their slowest member)')
           verdict = 'WITHIN BUDGET' if r.within_budget else 'OVER BUDGET'
+          print(f'Detector budget  : {DETECTOR_BUDGET_MS:.1f}ms ({BUDGET_MS:.0f}ms minus overhead)')
           print(f'Verdict          : {verdict} (headroom {r.headroom_ms:.1f}ms)')
           print()
-          if r.total_allocation_ms > BUDGET_MS and r.within_budget:
+          if r.total_allocation_ms > DETECTOR_BUDGET_MS and r.within_budget:
               print('Note: the serial sum exceeds the budget but parallel execution brings the')
               print('critical path under it. Parallelism is what makes the inline tier fit.')
 
@@ -452,81 +460,49 @@ deliverables:
     filename: latency_allocation_table.py
     lang: python
     description: >
-      Divides the tier budget, minus the fixed overhead spent before any detector runs, across the
-      inline detectors by weight, producing a per-detector allocation and its share of the detector
-      budget with a rationale for each. Shows how much of the budget is overhead and how much
-      remains for detection.
+      Prints the allocations of latency_budget_engine.py as a table, with how each detector runs and
+      the rationale for its size. Shows how much of the budget is overhead, how much remains for
+      detection, and the critical path when every detector uses its full allocation.
     notes: >
-      Python 3.12, single quotes throughout per book convention, no external dependencies, prints
-      the weighted per-detector allocation table and the overhead breakdown.
+      Python 3.12, single quotes throughout per book convention, no external dependencies; imports
+      the allocations from latency_budget_engine.py, so the table and the engine cannot disagree.
     code: |
       # latency_allocation_table.py
       # Section 14.04: Latency Budget Allocation Table
       # 20260121 | AI Security Mastery -- Chapter 14 by Raghav Dinesh
       # Single quotes throughout per book convention
 
-      from dataclasses import dataclass, field
-      from typing import List
+      from latency_budget_engine import BUDGET_MS, DETECTOR_BUDGET_MS, DETECTORS, RESERVED_OVERHEAD_MS, build_report
 
-
-      BUDGET_MS = 50.0
-      RESERVED_OVERHEAD_MS = 8.0  # gateway, network hop, serialisation -- not available to detectors
-      PARALLEL_GROUP = {'Injection classifier', 'Jailbreak classifier'}  # the two input classifiers run concurrently
-
-
-      @dataclass
-      class Allocation:
-          detector: str
-          allocation_ms: float
-          share_of_detector_budget: float
-          rationale: str
-
-
-      def build_allocations(detector_budget_ms: float) -> List[Allocation]:
-          # Detectors and their relative weights (heavier ML classifiers get more).
-          raw = [
-              ('Signature match', 1.0, 'Cheap exact and pattern match, near-constant time'),
-              ('Heuristic rules', 1.5, 'Small rule set evaluated over the request'),
-              ('Injection classifier', 6.0, 'Transformer-based input classifier, the heaviest inline check'),
-              ('Jailbreak classifier', 5.0, 'Second input classifier, run in parallel with injection'),
-              ('Output PII scanner', 3.0, 'Serial post-processing scan of the response'),
-          ]
-          weight_total = sum(w for _, w, _ in raw)
-          allocations: List[Allocation] = []
-          for name, w, reason in raw:
-              share = w / weight_total
-              allocations.append(Allocation(name, round(detector_budget_ms * share, 1), round(share * 100, 1), reason))
-          return allocations
+      RATIONALE = {
+          'Signature match': 'Cheap exact and pattern match, near-constant time',
+          'Heuristic rules': 'Small rule set evaluated over the request',
+          'Injection classifier': 'Transformer-based input classifier, the heaviest inline check',
+          'Jailbreak classifier': 'Second input classifier, run in parallel with injection',
+          'Output PII scanner': 'Serial post-processing scan of the response',
+      }
 
 
       def print_table() -> None:
-          detector_budget = BUDGET_MS - RESERVED_OVERHEAD_MS
-          print('=' * 82)
+          print('=' * 96)
           print('LATENCY BUDGET ALLOCATION TABLE')
           print(f'Total budget {BUDGET_MS:.0f}ms  -  reserved overhead {RESERVED_OVERHEAD_MS:.0f}ms '
-                f'=  {detector_budget:.0f}ms for detectors')
-          print('=' * 82)
-          allocations = build_allocations(detector_budget)
-          header = 'Detector'.ljust(24) + 'Alloc (ms)'.ljust(13) + 'Share'.ljust(10) + 'Rationale'
-          print(header)
-          print('-' * 82)
-          for a in allocations:
-              line = a.detector.ljust(24) + f'{a.allocation_ms:.1f}'.ljust(13) + f'{a.share_of_detector_budget:.1f}%'.ljust(10) + a.rationale
-              print(line)
-          print('-' * 82)
-          allocated = sum(a.allocation_ms for a in allocations)
-          print(f'Allocated to detectors: {allocated:.1f}ms of {detector_budget:.0f}ms available')
-          serial = sum(a.allocation_ms for a in allocations if a.detector not in PARALLEL_GROUP)
-          group = max(a.allocation_ms for a in allocations if a.detector in PARALLEL_GROUP)
-          critical = RESERVED_OVERHEAD_MS + serial + group
-          print(f'Critical path if every detector uses its full allocation: {RESERVED_OVERHEAD_MS:.0f}ms overhead '
-                f'+ {serial:.1f}ms serial')
-          print(f'  + {group:.1f}ms for the parallel input classifiers (their slowest member) = {critical:.1f}ms, '
-                f'{BUDGET_MS - critical:.1f}ms under budget')
-          print()
-          print('Splitting the budget by weight as if every detector ran in series is the')
-          print('conservative allocation; running the input classifiers in parallel returns the')
-          print('smaller of their two shares as headroom.')
+                f'=  {DETECTOR_BUDGET_MS:.0f}ms for detectors')
+          print('=' * 96)
+          print('Detector'.ljust(24) + 'Alloc (ms)'.ljust(12) + 'Runs'.ljust(10) + 'Rationale')
+          print('-' * 96)
+          for d in DETECTORS:
+              runs = 'parallel' if d.execution.startswith('parallel_') else 'serial'
+              print(d.name.ljust(24) + f'{d.allocation_ms:.1f}'.ljust(12) + runs.ljust(10) + RATIONALE[d.name])
+          print('-' * 96)
+          parallel = max(d.allocation_ms for d in DETECTORS if d.execution.startswith('parallel_'))
+          serial = sum(d.allocation_ms for d in DETECTORS if not d.execution.startswith('parallel_'))
+          report = build_report(DETECTORS)
+          print(f'Sum of the allocations: {report.total_allocation_ms:.0f}ms, more than the {DETECTOR_BUDGET_MS:.0f}ms '
+                'available, so the detectors cannot all run in series.')
+          print(f'Critical path if every detector uses its full allocation: {RESERVED_OVERHEAD_MS:.0f}ms overhead')
+          print(f'  + {parallel:.0f}ms for the parallel input detectors (their slowest member) + {serial:.0f}ms serial')
+          print(f'  = {RESERVED_OVERHEAD_MS + report.critical_path_ms:.0f}ms, {report.headroom_ms:.0f}ms under budget')
           print()
           print('The reserved overhead is spent before any detector runs -- the network hop,')
           print('gateway processing, and serialisation. Only what remains is the detector budget,')

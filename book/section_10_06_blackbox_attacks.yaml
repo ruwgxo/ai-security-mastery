@@ -265,7 +265,7 @@ prose_content:
         text: >
           NES is more query-efficient at matched perturbation quality. With 2k=50 queries per
           gradient step and 40 steps, NES spends 2,000 queries per adversarial example, and that
-          budget does not buy white-box strength. On the demo task at epsilon=16/255
+          budget does not buy white-box strength. On the linear demo model at epsilon=16/255
           (blackbox_vs_whitebox_comparison.py, 32 images), NES with 2,000 queries per image succeeds
           on 28.1%, where white-box FGSM succeeds on 78.1% and PGD-20 with three restarts on 87.5%;
           nes_attack.py raises NES to 37.5% with 4,000 queries. At 40 steps with 50 queries each,
@@ -296,7 +296,9 @@ prose_content:
           natural image). Later queries converge toward x_orig from a specific direction. The
           distribution shifts over time from uniformly distributed noise to concentrated near the
           natural image. A per-session query distribution monitor that tracks centroid drift would
-          detect this convergence pattern.
+          see this convergence. blackbox_detection_signal_analyser.py records the real query streams
+          on the demo task: the centroid of the first 100 Boundary Attack queries lies 9.271 (L2)
+          from that of the last 100, against 1.049 for a benign session of 1,000 different images.
       - type: prose
         text: >
           NES queries are easier to detect at the session level: they arrive in pairs (x + sigma*u
@@ -304,7 +306,10 @@ prose_content:
           clustered tightly around the current attack point x_t, and the cluster radius is sigma.
           Multiple NES steps produce a sequence of clusters, each close to the previous one,
           drifting toward the adversarial region. This structured query pattern is statistically
-          distinguishable from benign query distributions.
+          distinguishable from benign query distributions: in the recorded NES stream 96.1% of
+          consecutive query pairs are mirrored around the same point and the median distance to the
+          closest earlier query is 0.012, against none and 8.506 in the benign session. These are
+          single recorded sessions that show the signals exist; they are not detection rates.
       - type: prose
         text: >
           The gap between Track 6 and Track 7 detection is the single-query case. Track 6 requires a
@@ -972,13 +977,14 @@ deliverables:
     filename: blackbox_detection_signal_analyser.py
     lang: python
     description: >
-      Simulates the query streams of Boundary Attack and NES and summarises their distance
-      statistics (mean, spread, centroid drift) -- the signals a Track 6 session monitor would read
-      -- and names the coverage gap Track 7 must close. It runs no model: the attack steps are
-      random-walk placeholders, so it shows the shape of each stream, not a detection rate
+      Records every query Boundary Attack and NES send to the trained demo model and computes three
+      signals a Track 6 session monitor could read from the queries alone (distance to the closest
+      earlier query, share of mirrored pairs, centroid drift), next to a benign session; names the
+      coverage gap Track 7 must close. One session of each kind shows the signals, not a detection
+      rate
     notes: >
-      Python 3.12, single quotes throughout per book convention. Requires: torch, numpy, matplotlib.
-      Standalone: it imports no other deliverable.
+      Python 3.12, single quotes throughout per book convention. Requires: torch, matplotlib.
+      Imports fgsm_attack.py (Section 10.3), boundary_attack.py and nes_attack.py.
     code: |
       # blackbox_detection_signal_analyser.py
       # Section 10.6: Black-Box Attack Detection Signal Analysis
@@ -986,135 +992,124 @@ deliverables:
       # Single quotes throughout per book convention
 
       import torch
-      import numpy as np
+      import torch.nn as nn
       import matplotlib.pyplot as plt
-      from typing import List
+      from typing import Dict, List
 
 
-      def simulate_nes_query_stream(x_orig: torch.Tensor, n_steps: int = 40,
-                                    n_samples: int = 50, sigma: float = 0.01) -> List[torch.Tensor]:
+      class QueryRecorder(nn.Module):
+          '''Wraps the attacked model and keeps every input it is asked about, in order.'''
+          def __init__(self, model: nn.Module):
+              super().__init__()
+              self.model = model
+              self.queries: List[torch.Tensor] = []
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              self.queries.extend(x.detach().clone().flatten(1))
+              return self.model(x)
+
+          def stream(self) -> torch.Tensor:
+              '''The recorded session, one flattened query per row.'''
+              return torch.stack(self.queries)
+
+
+      # A session monitor sees only the queries: it does not know the attacked image,
+      # the model or the attack. Every signal below uses the queries alone.
+
+      def nearest_earlier_distance(stream: torch.Tensor) -> float:
+          '''Median L2 distance from a query to the closest query sent before it.'''
+          dist = torch.cdist(stream, stream)
+          later = torch.tril(torch.ones_like(dist, dtype=torch.bool), diagonal=-1)
+          return dist.masked_fill(~later, float('inf'))[1:].min(dim=1).values.median().item()
+
+
+      def mirrored_pair_share(stream: torch.Tensor, tolerance: float = 0.1) -> float:
           '''
-          Simulate the NES query stream without running the actual model.
-          Returns the sequence of query inputs (centre point + antithetic pairs).
-          Useful for analysing query distribution without attack execution.
+          Share of query pairs (1-2, 3-4, ...) that are mirrored around the midpoint of the
+          next pair: x + sigma*u and x - sigma*u for changing u and the same x. Pixels at 0
+          or 1 are skipped, because clipping to the valid range breaks the mirror there.
           '''
-          queries = []
-          x_t = x_orig.clone()
-          for step in range(n_steps):
-              for _ in range(n_samples // 2):
-                  u = torch.randn_like(x_t)
-                  u = u / (u.view(-1).norm() + 1e-8)
-                  queries.append(torch.clamp(x_t + sigma * u, 0.0, 1.0))
-                  queries.append(torch.clamp(x_t - sigma * u, 0.0, 1.0))
-              # Simulate small step in a random direction (placeholder for actual gradient step)
-              x_t = torch.clamp(x_t + 0.005 * torch.randn_like(x_t), 0.0, 1.0)
-          return queries
+          a, b = stream[0::2], stream[1::2]
+          n = min(len(a), len(b))
+          a, b = a[:n], b[:n]
+          mid, half = (a + b) / 2, (a - b) / 2
+          inside = (a > 0) & (a < 1) & (b > 0) & (b < 1)
+          both = inside[:-1] & inside[1:]
+          gap = ((mid[1:] - mid[:-1]) * both).norm(dim=1)
+          radius = (half[:-1] * both).norm(dim=1)
+          return (gap < tolerance * radius).float().mean().item()
 
 
-      def simulate_boundary_query_stream(x_orig: torch.Tensor, n_steps: int = 500,
-                                         init_scale: float = 1.0) -> List[torch.Tensor]:
-          '''
-          Simulate Boundary Attack query stream: starts far from x_orig, converges toward it.
-          Returns the sequence of query inputs.
-          '''
-          queries = []
-          # Start far from x_orig (uniform random image)
-          x_t = torch.rand_like(x_orig) * init_scale
-          for step in range(n_steps):
-              # Orthogonal query
-              delta = x_t - x_orig
-              l2 = delta.norm(p=2)
-              u = torch.randn_like(x_t)
-              u = u / (u.view(-1).norm() + 1e-8)
-              queries.append(torch.clamp(x_t + 0.04 * l2 * u, 0.0, 1.0))
-              # Radial query (toward x_orig)
-              x_t = torch.clamp(x_t + 0.02 * (x_orig - x_t), 0.0, 1.0)
-              queries.append(x_t.clone())
-          return queries
+      def centroid_path(stream: torch.Tensor, window: int = 100) -> List[float]:
+          '''Distance of each window's centroid from the last window's: falls as a session converges.'''
+          centroids = [w.mean(0) for w in stream.split(window) if len(w) == window]
+          return [(c - centroids[-1]).norm().item() for c in centroids]
 
 
-      def compute_query_distribution_stats(queries: List[torch.Tensor],
-                                           x_orig: torch.Tensor) -> dict:
-          '''Compute statistics of a query stream relative to the natural image.'''
-          l2_dists = [
-              (q - x_orig).view(-1).norm(p=2).item()
-              for q in queries
-          ]
-          flat_queries = torch.stack([q.view(-1) for q in queries])
-          centroid = flat_queries.mean(0)
-          centroid_drift = (centroid - x_orig.view(-1)).norm(p=2).item()
-          std_of_l2 = float(np.std(l2_dists))
+      def session_signals(stream: torch.Tensor) -> Dict[str, float]:
+          '''The three signals for one session.'''
+          path = centroid_path(stream)
           return {
-              'mean_l2': float(np.mean(l2_dists)),
-              'min_l2': float(np.min(l2_dists)),
-              'max_l2': float(np.max(l2_dists)),
-              'std_l2': std_of_l2,
-              'centroid_drift': centroid_drift,
-              'n_queries': len(queries),
+              'queries': len(stream),
+              'nearest_earlier_l2': nearest_earlier_distance(stream),
+              'mirrored_pair_share': mirrored_pair_share(stream),
+              'first_to_last_centroid_l2': path[0],
           }
 
 
-      def print_detection_report(stats: dict, attack_name: str) -> None:
-          print(f'\n{attack_name} query stream statistics:')
-          for k, v in stats.items():
-              print(f'  {k:<22}: {v:.4f}' if isinstance(v, float) else f'  {k:<22}: {v}')
-
-
-      def plot_l2_distribution(nes_stats_per_step: List[float],
-                               ba_stats_per_step: List[float],
-                               save_path: str = 'blackbox_detection_signals.png') -> None:
-          fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
-
-          ax1.plot(nes_stats_per_step, color='#2980b9', linewidth=2,
-                   label='NES: mean L2 from x_orig per step')
-          ax1.set_xlabel('Step', fontsize=11)
-          ax1.set_ylabel('Mean L2 distance from x_orig', fontsize=11)
-          ax1.set_title('NES Query Distribution\n(tight cluster around current x_t; detectable by Track 6)', fontsize=11)
-          ax1.legend(fontsize=9)
-          ax1.grid(True, alpha=0.3)
-
-          ax2.plot(ba_stats_per_step, color='#e74c3c', linewidth=2,
-                   label='Boundary Attack: L2 from x_orig per query')
-          ax2.set_xlabel('Query index', fontsize=11)
-          ax2.set_ylabel('L2 distance from x_orig', fontsize=11)
-          ax2.set_title('Boundary Attack Query Distribution\n(converges toward x_orig; centroid drift detectable)', fontsize=11)
-          ax2.legend(fontsize=9)
-          ax2.grid(True, alpha=0.3)
-
+      def plot_centroid_paths(paths: Dict[str, List[float]],
+                              save_path: str = 'blackbox_detection_signals.png') -> None:
+          fig, ax = plt.subplots(figsize=(8, 5))
+          for (name, path), colour in zip(paths.items(), ('#27ae60', '#2980b9', '#e74c3c')):
+              ax.plot(range(1, len(path) + 1), path, color=colour, linewidth=2, label=name)
+          ax.set_xlabel('Window of 100 queries', fontsize=11)
+          ax.set_ylabel('L2 distance to the last window centroid', fontsize=11)
+          ax.set_title('Centroid drift of recorded query streams', fontsize=11)
+          ax.legend(fontsize=9)
+          ax.grid(True, alpha=0.3)
           plt.tight_layout()
           plt.savefig(save_path, dpi=150, bbox_inches='tight')
           print(f'Saved: {save_path}')
-          plt.show()
+          plt.close(fig)
+
+
+      def demo() -> None:
+          try:
+              from boundary_attack import boundary_attack
+              from fgsm_attack import demo_setup, make_demo_dataset
+              from nes_attack import nes_attack
+          except ImportError:
+              print('Run from directory containing fgsm_attack.py, boundary_attack.py and nes_attack.py')
+              return
+
+          model, x, y, clean_acc = demo_setup(n_eval=1)
+          print(f'ToyLinear trained on the synthetic demo task: clean accuracy {clean_acc:.3f}')
+          print('Query streams recorded while each attack runs against one held-out image')
+          torch.manual_seed(42)
+          benign = QueryRecorder(model)
+          benign(make_demo_dataset(1000, seed=20_000)[0])      # a user classifying 1,000 different images
+          nes = QueryRecorder(model)
+          nes_attack(nes, x, y, epsilon=16.0 / 255.0, n_steps=40, n_samples=50)
+          boundary = QueryRecorder(model)
+          boundary_attack(boundary, x, y, n_steps=1000)
+
+          streams = {'benign session': benign.stream(), 'NES': nes.stream(),
+                     'Boundary Attack': boundary.stream()}
+          print(f'{"Session":<17} {"queries":<9} {"nearest earlier L2":<20} {"mirrored pairs":<16} '
+                f'{"centroid, first to last L2"}')
+          print('-' * 90)
+          for name, stream in streams.items():
+              s = session_signals(stream)
+              print(f'{name:<17} {s["queries"]:<9} {s["nearest_earlier_l2"]:<20.3f} '
+                    f'{s["mirrored_pair_share"]:<16.3f} {s["first_to_last_centroid_l2"]:.3f}')
+          print()
+          print('A session monitor (Track 6) can read these signals because each attack needs many queries.')
+          print('One adversarial example submitted on its own leaves no stream: Track 7 has to judge it.')
+          plot_centroid_paths({name: centroid_path(stream) for name, stream in streams.items()})
 
 
       if __name__ == '__main__':
-          torch.manual_seed(42)
-          x_orig = torch.rand(1, 1, 28, 28)
-
-          # NES query stream analysis
-          nes_queries = simulate_nes_query_stream(x_orig, n_steps=40, n_samples=50)
-          nes_stats = compute_query_distribution_stats(nes_queries, x_orig)
-          print_detection_report(nes_stats, 'NES (soft-label attack)')
-
-          # Boundary Attack query stream analysis
-          ba_queries = simulate_boundary_query_stream(x_orig, n_steps=500)
-          ba_stats = compute_query_distribution_stats(ba_queries, x_orig)
-          print_detection_report(ba_stats, 'Boundary Attack (hard-label attack)')
-
-          # Per-step mean L2 for NES (cluster tightness)
-          nes_per_step = []
-          chunk = 50  # n_samples per step
-          for i in range(0, len(nes_queries), chunk):
-              step_queries = nes_queries[i:i + chunk]
-              dists = [(q - x_orig).view(-1).norm(p=2).item() for q in step_queries]
-              nes_per_step.append(float(np.mean(dists)))
-
-          ba_l2_series = [(q - x_orig).view(-1).norm(p=2).item() for q in ba_queries]
-
-          print('\nDetection gap summary:')
-          print('  Track 6 detects: NES symmetric pairs, Boundary convergence (multi-query)')
-          print('  Track 7 needed for: single adversarial example submission (no campaign)')
-          plot_l2_distribution(nes_per_step, ba_l2_series)
+          demo()
 common_mistakes:
   - subject: >
       Initialising Boundary Attack from the original input x_orig (which is correctly classified)

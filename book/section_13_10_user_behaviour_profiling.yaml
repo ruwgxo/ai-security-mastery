@@ -553,8 +553,9 @@ deliverables:
     description: >
       Maintains the entity cross-session risk score with decay so an isolated event fades and
       reinforcement so repeated events compound, balancing fairness for false positives against
-      effectiveness against repeat offenders. Implements the decay and reinforcement dynamics from
-      Section 13.10 Part 4.
+      effectiveness against repeat offenders. The score is squashed to [0, 1] in the same way as the
+      profiler's cross-session risk, which it equals when reinforcement is switched off. Implements
+      the decay and reinforcement dynamics from Section 13.10 Part 4.
     notes: 'Python 3.12, single quotes throughout per book convention, standard library only'
     code: |
       # risk_score_engine.py
@@ -562,13 +563,14 @@ deliverables:
       # 20260621 | AI Security Mastery -- Chapter 13 by Raghav Dinesh
       # Single quotes throughout per book convention
 
+      import math
       from dataclasses import dataclass, field
       from typing import Dict
 
 
       @dataclass
       class RiskState:
-          score: float = 0.0
+          total: float = 0.0          # decayed, reinforced sum of severities (unbounded)
           last_update: float = 0.0
           recent_event_count: int = 0
 
@@ -585,26 +587,32 @@ deliverables:
                   st.last_update = now
                   return
               age = max(0.0, now - st.last_update)
-              st.score *= 0.5 ** (age / self.half_life_s)
+              st.total *= 0.5 ** (age / self.half_life_s)
               st.last_update = now
+
+          @staticmethod
+          def _risk(total: float) -> float:
+              # Squash to [0, 1], as user_behaviour_profiler.py does, so the 13.11 gateway can weight
+              # this score next to its other [0, 1] inputs.
+              return 1.0 - math.exp(-total)
 
           def add_event(self, entity: str, severity: float, now: float) -> float:
               st = self.states.setdefault(entity, RiskState())
               self._decay(st, now)
               # Reinforcement: if the entity already carries risk, a new event compounds
               gain = severity
-              if st.score > 0.1:
+              if self._risk(st.total) > 0.1:
                   gain *= self.reinforce_factor
                   st.recent_event_count += 1
-              st.score = min(2.0, st.score + gain)
-              return round(st.score, 3)
+              st.total += gain
+              return round(self._risk(st.total), 3)
 
           def current(self, entity: str, now: float) -> float:
               st = self.states.get(entity)
               if st is None:
                   return 0.0
               self._decay(st, now)
-              return round(st.score, 3)
+              return round(self._risk(st.total), 3)
 
 
       if __name__ == '__main__':
@@ -621,18 +629,13 @@ deliverables:
           # Repeat offender: events close together reinforce
           plain = RiskScoreEngine(reinforce_factor=1.0)
           print('\nRepeat offender, one 0.6 event a day:')
-          cap_day = {}
           for d in range(4):
               r = eng.add_event('user_repeat', 0.6, now + d * day)
               p = plain.add_event('user_repeat', 0.6, now + d * day)
-              cap = '  (at the 2.0 cap)' if r >= 2.0 else ''
-              for name, v in (('with', r), ('without', p)):
-                  if v >= 2.0:
-                      cap_day.setdefault(name, d + 1)
-              print(f'  day {d + 1}: with reinforcement {r:<6} without {p}{cap}')
+              print(f'  day {d + 1}: with reinforcement {r:<6} without {p}')
           print('Decay lets the clean entity recover over a few weeks; reinforcement compounds the')
-          with_r, without_r = cap_day.get('with'), cap_day.get('without')
-          print(f'repeat offender, which reaches the cap on day {with_r} against day {without_r} without it.')
+          print(f'repeat offender: {r} after the fourth event against {p} without it. Both stay within')
+          print('[0, 1], the range the 13.11 gateway expects for entity risk.')
   - heading: 'Entity Resolver'
     id: deliverable_4
     filename: entity_resolver.py
