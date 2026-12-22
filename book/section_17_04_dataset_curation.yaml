@@ -137,12 +137,18 @@ prose_content:
           current threat and traffic. The analyst, in dispositioning alerts, is doing double duty:
           resolving the immediate incident and, at the same time, generating the training data that
           will improve the detector that raised it. This section builds the pipeline that captures
-          that second output. Its labels have one blind spot: an attack the detector missed never
+          that second output. Its labels have two blind spots. An attack the detector missed never
           became an alert, so dispositions alone cannot teach the detector the attacks it misses.
           The Chapter 12 Section 12.14 annotation queue, which sends a sample of uncertain,
-          unalerted requests to analysts, supplies those labels alongside the dispositions. But a
-          disposition stream is not a training set as it stands, and the rest of the section is
-          about the three things that have to happen before it becomes one.
+          unalerted requests to analysts, supplies those labels alongside the dispositions. And a
+          benign request that raised no alert is never dispositioned either, so every benign label
+          is one that looked suspicious; a trainer that sees only those reads the false-positive
+          cost as far higher than it is and raises its threshold. A random review sample, a small
+          set of unalerted requests picked at random for the same analysts, supplies ordinary benign
+          labels. The Section 17.06 loop reviews both samples every cycle, and the curator records
+          which of the three sources each label came from. But a disposition stream is not a
+          training set as it stands, and the rest of the section is about the three things that have
+          to happen before it becomes one.
   - heading: 'Resolving Conflicting Dispositions'
     id: part_2
     blocks:
@@ -334,7 +340,8 @@ deliverables:
     lang: python
     description: >
       Turns a stream of analyst dispositions into a curated, quality-gated labelled dataset.
-      AlertDisposition captures one analyst's verdict on one detection with a confidence;
+      AlertDisposition captures one analyst's verdict on one detection with a confidence and the
+      reason it was reviewed (an alert, the boundary review, or the random review sample);
       resolve_disposition combines conflicting dispositions of the same detection by
       confidence-weighted vote into a single LabelledExample whose confidence reflects the agreement
       (a vote with a missing or negative confidence carries no weight, and an exact tie resolves to
@@ -369,6 +376,11 @@ deliverables:
       # refusing to emit a dataset whose label quality is too low to train on safely.
       # It extends the Chapter 12 Section 12.14 live curation with the analyst-
       # disposition feedback the Chapter 16 SIEM integration makes available.
+      #
+      # Alerts are not the only requests analysts label. Two reviewed samples of the
+      # unalerted traffic join them, as in the 17.06 loop: a boundary review of requests
+      # just below the threshold, where missed attacks are, and a random review sample,
+      # without which every benign label would be one that looked suspicious.
 
       from collections import Counter, defaultdict
       from dataclasses import dataclass, field
@@ -396,6 +408,7 @@ deliverables:
           disposition: Disposition
           analyst_id: str
           confidence: float = 1.0                  # 0..1 weight for this analyst's call
+          source: str = 'alert'                    # why it was reviewed: 'alert' | 'boundary_review' | 'random_review'
 
 
       # --- A finalised label on a detection ---------------------------------------
@@ -408,6 +421,7 @@ deliverables:
           payload_ref: str
           is_attack: bool
           label_confidence: float                  # agreement-weighted confidence in the label
+          source: str = 'alert'                    # where the reviewed request came from
 
 
       # --- Resolving conflicting dispositions -------------------------------------
@@ -431,7 +445,7 @@ deliverables:
           winning = tp_w if is_attack else fp_w
           first = group[0]
           return LabelledExample(first.detection_id, first.detector, first.surface,
-                                 first.payload_ref, is_attack, round(winning / total, 4))
+                                 first.payload_ref, is_attack, round(winning / total, 4), first.source)
 
 
       # --- Class imbalance --------------------------------------------------------
@@ -477,6 +491,10 @@ deliverables:
           dropped_low_confidence: int
           trainable: bool
           reasons: List[str] = field(default_factory=list)
+
+          def labels_by_source(self) -> Dict[str, int]:
+              '''How many kept labels came from alerts, the boundary review, and the random review sample.'''
+              return dict(Counter(e.source for e in self.examples))
 
           def training_view(self, cfg: CurationQualityConfig) -> List[LabelledExample]:
               '''A rebalanced subset for retraining: keep every attack, cap benign at
@@ -537,16 +555,18 @@ deliverables:
           for i in range(8):
               curator.ingest(AlertDisposition(f'atk-{i}', 'prompt_injection', 'input',
                                               f'ref-atk-{i}', Disposition.TRUE_POSITIVE, 'ana-1'))
-          # 120 false positives -- benign traffic an analyst cleared (15 per real attack,
-          # the proportion a rare-attack alert stream produces). A third of them drew a
-          # weak dissent from a second reviewer, so their labels are less certain.
+          # 120 benign requests (15 per real attack): 80 were false alerts an analyst
+          # cleared, and 40 come from the random review sample of unalerted traffic. A
+          # third of them drew a weak dissent from a second reviewer, so their labels are
+          # less certain.
           for i in range(120):
+              src = 'alert' if i < 80 else 'random_review'
               curator.ingest(AlertDisposition(f'ben-{i}', 'prompt_injection', 'input',
-                                              f'ref-ben-{i}', Disposition.FALSE_POSITIVE, 'ana-2'))
+                                              f'ref-ben-{i}', Disposition.FALSE_POSITIVE, 'ana-2', source=src))
               if i % 3 == 0:
                   curator.ingest(AlertDisposition(f'ben-{i}', 'prompt_injection', 'input',
                                                   f'ref-ben-{i}', Disposition.TRUE_POSITIVE, 'ana-4',
-                                                  confidence=0.3))
+                                                  confidence=0.3, source=src))
           # One contested detection: senior (0.9) says TP, junior (0.4) says FP -> TP but lower confidence.
           curator.ingest(AlertDisposition('contested', 'pii_scanner', 'output', 'ref-c',
                                           Disposition.TRUE_POSITIVE, 'senior', confidence=0.9))
@@ -566,6 +586,7 @@ deliverables:
           print(f'contested label   : attack={contested[0].is_attack} '
                 f'confidence={contested[0].label_confidence:.3f} (0.9 / (0.9 + 0.4))')
           print(f'labelled examples : {len(ds.examples)}')
+          print(f'  by source       : {ds.labels_by_source()}')
           print(f'  attacks / benign: {ds.balance.attacks} / {ds.balance.benign}')
           print(f'  imbalance ratio : {ds.balance.imbalance_ratio:.1f} : 1')
           print(f'  attack fraction : {ds.balance.attack_fraction:.3f}')
@@ -692,6 +713,7 @@ section_summary:
     labels trustworthy but not perfect.
   key_takeaways:
     - 'The feedback loop closes at the analyst: a disposition of a SIEM alert is a label on the detection that produced it'
+    - 'Alerts label only what looked suspicious: a boundary review and a random review sample of unalerted traffic supply the missed attacks and the ordinary benign requests'
     - 'Conflicting dispositions are resolved by confidence-weighted vote, and the agreement becomes the label''s own confidence'
     - 'The curated set keeps the true imbalanced distribution for evaluation; a separate rebalanced view is used for training'
     - 'Training on a benign-dominated set teaches a detector to call everything benign, so the majority class must be capped'
