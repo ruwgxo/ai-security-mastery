@@ -11,8 +11,8 @@ make the book more correct, clearer, or more current are welcome.
   Say where you got stuck and why.
 - **Currency**: AI security moves fast. If an attack, defense, or reference
   in the book has been superseded, open an issue with a source.
-- **Suggestions for v2.0**: especially in agentic/MCP security — see the
-  Roadmap in the README.
+- **Suggestions for the next version**: especially in agentic/MCP security —
+  see "Planned" in the README.
 
 ## What's not a fit
 
@@ -39,15 +39,16 @@ make the book more correct, clearer, or more current are welcome.
   Adversarial data is the whole point of this book.
 - Verified: if you change a function that has a derivative, the numerical
   gradient check must still pass. If you add one, add its check.
-- Every code block must run as-is when copied out of its YAML section, with
-  only `requirements.txt` installed.
+- New code must run as-is when copied out of its YAML section, with only
+  `requirements.txt` installed. If it needs another file of the chapter, or a
+  package from `requirements-extras.txt`, the section says so.
 
 ## Format conventions
 
 - Book content lives in `book/`, one YAML file per section:
   `section_NN_MM_description.yaml`, indexed by `chapter_NN_index.yaml`.
-- Match the structure of neighboring sections: `overview`,
-  concept blocks, `security_implications`, `key_takeaways`.
+- Match the structure of neighboring sections: `overview`, `prose_content`,
+  `deliverables`, `section_summary`.
 - Every section connects to security. If a contribution doesn't answer
   "why does this matter for attack or defense," it isn't finished.
 
