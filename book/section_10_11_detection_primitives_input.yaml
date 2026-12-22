@@ -260,10 +260,10 @@ prose_content:
           is adversarial both before and after the squeezer is applied, so the squeezer score is
           near zero despite the example being adversarial. The Section 10.5 defence_evaluator_cw.py
           deliverable implements exactly this attack. squeezer_adaptive_adversary_test.py measures
-          its effect on the squeezer ensemble on the demo task: detection of the C&W examples that
-          fool the model falls from 75.8% (non-adaptive) to 59.3% (adaptive through the sigma=1
-          squeeze), and the share of inputs that fool the model unflagged rises from 12.5% to 17.2%,
-          at 7.8% false positives.
+          its effect on the squeezer ensemble on the linear demo model: detection of the C&W
+          examples that fool the model falls from 75.8% (non-adaptive) to 59.3% (adaptive through
+          the sigma=1 squeeze), and the share of inputs that fool the model unflagged rises from
+          12.5% to 17.2%, at 7.8% false positives.
       - type: prose
         text: >
           The practical implication: feature squeezing alone cannot be the complete Track 7
@@ -303,11 +303,17 @@ prose_content:
           flag if predictions disagree. An input containing homoglyphs or zero-width characters that
           was adversarially crafted to fool the text classifier on the non-normalised version will
           classify correctly after canonicalisation -- the disagreement is the detection signal.
+          text_canonicaliser.py measures this on five trained classifiers from Section 10.9's text
+          demo task: every homoglyph and zero-width text that passes the classifier is detected, and
+          every one is flagged again once canonicalised, with no false positive on natural reviews,
+          accented words included. A review that contains no invisible or confusable character is
+          unchanged by canonicalisation, so the zero false positive rate follows from the design; it
+          also means TextFooler texts are never detected this way.
       - type: prose
         text: >
           Synonym normalisation is a softer text squeezer: replace words with their most common
           synonym (using a standardised synonym dictionary) and check prediction stability. This
-          catches TextFooler-style attacks where the adversary substituted less-common synonyms to
+          targets TextFooler-style attacks where the adversary substituted less-common synonyms to
           evade the classifier. The limitation is that synonym normalisation may change the
           semantics of specialised text (technical documents, proper nouns) producing false
           positives.
@@ -882,6 +888,7 @@ deliverables:
           '\u039d': 'N',   # Greek nu -> Latin N
           '\u039f': 'O',   # Greek omicron -> Latin O
           '\u03a4': 'T',   # Greek tau -> Latin T
+          '\u0396': 'Z',   # Greek zeta -> Latin Z
       }
 
 
@@ -917,7 +924,7 @@ deliverables:
           model,
           text: str,
           canonicalise_fn: Callable[[str], str],
-          max_len: int = 64,
+          max_len: int = 96,
       ) -> float:
           '''
           Text squeezer detection score: probability difference between
@@ -943,7 +950,7 @@ deliverables:
           model,
           text: str,
           threshold: float = 0.05,
-          max_len: int = 64,
+          max_len: int = 96,
       ) -> Tuple[bool, float, str]:
           '''
           Combined text squeezer detection:
@@ -960,36 +967,53 @@ deliverables:
 
       def demo() -> None:
           try:
-              import torch
-              from token_substitution_attack import ToyTextClassifier
+              from character_level_attack import homoglyph_attack, zero_width_attack
+              from token_substitution_attack import (SYNONYM_GROUPS, make_review_dataset, predict,
+                                                     text_demo_setup, textfooler_attack)
           except ImportError:
-              print('Run from directory containing token_substitution_attack.py')
+              print('Run from directory containing the Section 10.9 deliverables')
               return
 
-          torch.manual_seed(42)
-          model = ToyTextClassifier()
-          model.eval()
-
-          test_cases = [
-              ('this product is terrible bad and awful', 'natural text'),
-              ('this product is terrible bаd and аwful', 'homoglyph (Cyrillic a)'),
-              ('this\u200b product\u200c is terrible bad', 'zero-width injection'),
-              ('this product is terrible bad and awful', 'identical text (no attack)'),
-          ]
+          negative = [w for _, polarity, words in SYNONYM_GROUPS if polarity == 0 for w in words]
+          natural, _ = make_review_dataset(500, seed=77)
+          accented = [t.replace('product', 'caf\u00e9').replace('service', 'na\u00efve service')
+                      for t in natural]
+          accented = [t for t in accented if not t.isascii()]
 
           print('Text Canonicaliser: Squeezer Detection for Adversarial Text')
-          print(f'{"Type":<35} {"score":<8} {"detected":<10} {"canonical differs?"}')
-          print('-' * 65)
-          for text, label in test_cases:
-              detected, score, canonical = detect_text_adversarial(model, text, threshold=0.02)
-              differs = (canonical != text)
-              print(f'{label:<35} {score:<8.4f} {str(detected):<10} {differs}')
+          print('Five classifiers trained on synthetic reviews; 200 flagged negative reviews attacked for each.')
+          print('Detected = predictions before and after canonicalisation differ by more than 0.05 (L1).')
+          print(f'{"Input":<26} {"passed":<16} {"detected":<16} {"flagged after canonicalising"}')
+          print('-' * 88)
+
+          def spread(values: List[float]) -> str:
+              return f'{min(values):.3f}-{max(values):.3f}' if min(values) < max(values) else f'{values[0]:.3f}'
+
+          setups = [text_demo_setup(n_eval=200, seed=seed)[:2] for seed in range(5)]
+          attacks = {
+              'homoglyph': lambda model, t: homoglyph_attack(t, negative, 99),
+              'zero-width': lambda model, t: zero_width_attack(t, negative),
+              'TextFooler': lambda model, t: textfooler_attack(model, t, 0)[0],
+          }
+          for name, attack in attacks.items():
+              passed, detected, restored = [], [], []
+              for model, texts in setups:
+                  through = [a for a in (attack(model, t) for t in texts) if predict(model, a) == 1]
+                  reports = [detect_text_adversarial(model, a) for a in through]
+                  passed.append(len(through) / len(texts))
+                  detected.append(sum(r[0] for r in reports) / len(through))
+                  restored.append(sum(predict(model, r[2]) == 0 for r in reports) / len(through))
+              print(f'{name:<26} {spread(passed):<16} {spread(detected):<16} {spread(restored)}')
+          for name, inputs in (('natural, ASCII', natural), ('natural, accented words', accented)):
+              rates = [sum(detect_text_adversarial(model, t)[0] for t in inputs) / len(inputs)
+                       for model, _ in setups]
+              print(f'{name:<26} {"-":<16} {spread(rates):<16} -')
 
           print()
           print('Unicode canonicalisation collapses confusables:')
-          sample = 'bаd аttаck'  # Cyrillic a characters
-          print(f'  Original:    {repr(sample)}')
-          print(f'  Canonical:   {repr(full_canonicalise(sample))}')
+          sample = 'b\u0430d \u0430tt\u0430ck'  # Cyrillic a characters
+          print(f'  Original:    {ascii(sample)}')
+          print(f'  Canonical:   {ascii(full_canonicalise(sample))}')
 
 
       if __name__ == '__main__':
@@ -1230,12 +1254,12 @@ common_mistakes:
       - label: Consequence
         value: >
           Adaptive adversaries using C&W with squeezer knowledge (Section 10.5
-          defence_evaluator_cw.py) reduce squeezer detection rates; on the demo task the ensemble's
-          rate falls from 75.8% to 59.3% (squeezer_adaptive_adversary_test.py). High-kappa C&W
-          adversarial examples (kappa=20) further reduce detection rates. Physical adversarial
-          patches are not effectively caught by per-pixel squeezing. The system is deployed
-          believing it is defended when it is not against motivated adversaries who know squeezing
-          is the defence.
+          defence_evaluator_cw.py) reduce squeezer detection rates; on the linear demo model the
+          ensemble's rate falls from 75.8% to 59.3% (squeezer_adaptive_adversary_test.py).
+          High-kappa C&W adversarial examples (kappa=20) further reduce detection rates. Physical
+          adversarial patches are not effectively caught by per-pixel squeezing. The system is
+          deployed believing it is defended when it is not against motivated adversaries who know
+          squeezing is the defence.
       - label: 'Correct Approach'
         value: >
           Squeezing is one of three Track 7 primitives. Section 10.12 consistency checking and
@@ -1313,7 +1337,7 @@ section_summary:
     - 'Three squeezers: Gaussian blur (L-inf attacks), bit-depth reduction (fine-grained), JPEG (structured frequency) -- each covers different attack families'
     - 'Threshold calibration must include hard natural examples near the decision boundary; easy-image calibration over-fits and fails in production'
     - 'Parallel squeezer execution is mandatory: sequential execution triples/quadruples latency and violates the 50ms P99 gateway budget'
-    - 'Squeezing alone is insufficient: adaptive C&W lowers squeezer-ensemble detection (75.8% to 59.3% on the demo task); the three-primitive Track 7 ensemble (squeezing + consistency + classifier) is required'
+    - 'Squeezing alone is insufficient: adaptive C&W lowers squeezer-ensemble detection (75.8% to 59.3% on the linear demo model); the three-primitive Track 7 ensemble (squeezing + consistency + classifier) is required'
     - 'Text analogues: Unicode NFKC normalisation + confusable replacement + zero-width removal; route text inputs to text canonicalisers, not image squeezers'
 next:
   kind: section

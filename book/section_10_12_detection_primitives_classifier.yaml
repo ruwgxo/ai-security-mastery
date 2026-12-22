@@ -278,8 +278,8 @@ prose_content:
           Back-translation implements paraphrase through machine translation: translate the text to
           an intermediate language (French, German) and back to English. The round-trip preserves
           semantic content but substitutes different words and phrases. In production, this requires
-          access to a translation API; Section 10.9 llm_adversarial_detection.py used a word-order
-          shuffle as a lightweight approximation.
+          access to a translation API; Section 10.9 llm_adversarial_detection.py replaces words from
+          a small synonym dictionary as a lightweight approximation.
       - type: prose
         text: >
           The text consistency check has a coverage gap that mirrors the image check's kappa gap:
@@ -290,6 +290,13 @@ prose_content:
           equivalent words and the trigger survives. Unicode anomaly detection
           (text_canonicaliser.py) is the better primitive for character-level attacks; text
           consistency checking is the better primitive for word-level semantic substitution attacks.
+          text_consistency_checker.py measures all three points on the Section 10.9 text demo task,
+          with each threshold set for at most 5% false positives. Averaged over five training seeds,
+          synonym variants flag every TextFooler text that passes the classifier and word-order
+          variants 21.4%. Neither flags a universal trigger, which Section 10.9's word-deletion
+          check covers, and synonym variants flag 14.7% of the homoglyph texts. The paraphraser and
+          the attack share one small dictionary, so the synonym rate is an upper bound, not an
+          expectation for production.
   - heading: 'The Three-Primitive Ensemble and Empirical Detection Rates'
     id: part_7
     blocks:
@@ -770,150 +777,169 @@ deliverables:
     filename: text_consistency_checker.py
     lang: python
     description: >
-      Paraphrase-based consistency check for text adversarial inputs; multiple word-order shuffle
-      variants test whether classification is stable; covers TextFooler-style attacks that are
-      fragile under paraphrase
+      Paraphrase-based consistency check for text adversarial inputs; synonym or word-order variants
+      test whether classification is stable, with a threshold calibrated on natural text; covers
+      TextFooler-style attacks that are fragile under paraphrase, not universal triggers
     notes: >
-      Python 3.12, single quotes throughout per book convention. Requires: torch. Import
-      ToyTextClassifier, text_to_tensor from token_substitution_attack.py. Paraphrase approximated
-      via word-order and synonym shuffle variants (no translation API). In production: use actual
-      back-translation API for higher-quality paraphrase.
+      Python 3.12, single quotes throughout per book convention. Requires: torch. Imports
+      token_substitution_attack.py; the demo also imports two other Section 10.9 attacks. Paraphrase
+      is approximated by swapping adjacent words or replacing words from the demo dictionary (no
+      translation API). In production: use actual back-translation API for higher-quality
+      paraphrase.
     code: |
       # text_consistency_checker.py
       # Section 10.12: Text Consistency Checker via Paraphrase Variants
       # 20260525 | AI Security Mastery by Raghav Dinesh
       # Single quotes throughout per book convention
 
-      import torch
       import random
-      from typing import List, Tuple
+
+      import torch
+      from typing import List, Optional, Tuple
 
 
-      # Simple synonym pairs for paraphrase approximation
-      PARAPHRASE_SYNONYMS = {
-          'terrible': ['awful', 'dreadful', 'horrible'],
-          'awful': ['terrible', 'dreadful', 'bad'],
-          'bad': ['poor', 'inferior', 'substandard'],
-          'good': ['fine', 'decent', 'acceptable'],
-          'great': ['excellent', 'superb', 'outstanding'],
-          'hate': ['dislike', 'detest', 'loathe'],
-          'love': ['adore', 'cherish', 'appreciate'],
-          'happy': ['pleased', 'content', 'satisfied'],
-          'sad': ['unhappy', 'sorrowful', 'downcast'],
-      }
-
-
-      def word_order_shuffle_paraphrase(text: str, seed: int = None) -> str:
-          '''Approximate paraphrase by shuffling adjacent word pairs.'''
-          if seed is not None:
-              random.seed(seed)
+      def word_order_shuffle_paraphrase(text: str, seed: Optional[int] = None) -> str:
+          '''Approximate paraphrase by swapping adjacent word pairs; the words stay the same.'''
+          rng = random.Random(seed)
           words = text.split()
           if len(words) < 2:
               return text
           shuffled = words.copy()
           indices = list(range(0, len(shuffled) - 1, 2))
-          random.shuffle(indices)
+          rng.shuffle(indices)
           for i in indices[:max(1, len(indices) // 2)]:
               shuffled[i], shuffled[i + 1] = shuffled[i + 1], shuffled[i]
           return ' '.join(shuffled)
 
 
-      def synonym_paraphrase(text: str) -> str:
-          '''Substitute words with synonyms from the paraphrase dictionary.'''
-          words = text.split()
+      def synonym_paraphrase(text: str, seed: Optional[int] = None, prefer_common: bool = False) -> str:
+          '''
+          Replace each word that has synonyms in the Section 10.9 demo dictionary.
+          prefer_common=False draws any other synonym with equal chance; True draws by how
+          common each word is in the training reviews, so rare words mostly become common.
+          '''
+          from token_substitution_attack import SYNONYM_GROUPS, WORD_GROUP, WORD_WEIGHTS
+          rng = random.Random(seed)
           result = []
-          for word in words:
-              lower = word.lower()
-              if lower in PARAPHRASE_SYNONYMS:
-                  syns = PARAPHRASE_SYNONYMS[lower]
-                  result.append(random.choice(syns))
-              else:
+          for word in text.split():
+              group = WORD_GROUP.get(word.lower())
+              if group is None:
                   result.append(word)
+                  continue
+              synonyms = SYNONYM_GROUPS[group][2]
+              if prefer_common:
+                  result.append(rng.choices(synonyms, weights=WORD_WEIGHTS[:len(synonyms)])[0])
+              else:
+                  result.append(rng.choice([w for w in synonyms if w != word.lower()]))
           return ' '.join(result)
 
 
-      def generate_text_variants(text: str, n_variants: int = 5) -> List[str]:
-          '''Generate N paraphrase variants using word-order shuffle and synonym substitution.'''
-          variants = []
-          for i in range(n_variants):
-              if i % 2 == 0:
-                  variants.append(word_order_shuffle_paraphrase(text, seed=i))
-              else:
-                  variants.append(synonym_paraphrase(text))
-          return variants
+      PARAPHRASERS = {
+          'word_order': word_order_shuffle_paraphrase,
+          'synonym': synonym_paraphrase,
+          'common_synonym': lambda text, seed=None: synonym_paraphrase(text, seed, prefer_common=True),
+      }
+
+
+      def generate_text_variants(text: str, n_variants: int = 20, method: str = 'synonym') -> List[str]:
+          '''Generate N paraphrase variants with one of PARAPHRASERS (same text, same variants).'''
+          return [PARAPHRASERS[method](text, seed=i) for i in range(n_variants)]
 
 
       def text_consistency_score(
           model,
           text: str,
-          n_variants: int = 5,
-          max_len: int = 64,
+          n_variants: int = 20,
+          max_len: int = 96,
+          method: str = 'synonym',
       ) -> float:
           '''
           Fraction of N paraphrase variants that disagree with original classification.
           TextFooler adversarial text is often fragile: specific synonym choices
           carry the adversarial property; different synonyms restore correct classification.
           '''
-          try:
-              from token_substitution_attack import text_to_tensor
-          except ImportError:
-              return 0.0
+          from token_substitution_attack import text_to_tensor
 
-          x_orig = text_to_tensor(text, max_len)
+          variants = [text] + generate_text_variants(text, n_variants, method)
           with torch.no_grad():
-              pred_orig = model(x_orig).argmax(dim=1).item()
+              preds = model(torch.cat([text_to_tensor(v, max_len) for v in variants])).argmax(dim=1)
+          return (preds[1:] != preds[0]).float().mean().item()
 
-          variants = generate_text_variants(text, n_variants)
-          disagreements = 0
-          for variant in variants:
-              x_var = text_to_tensor(variant, max_len)
-              with torch.no_grad():
-                  pred_var = model(x_var).argmax(dim=1).item()
-              if pred_var != pred_orig:
-                  disagreements += 1
 
-          return disagreements / n_variants
+      def calibrate_threshold(model, natural_texts: List[str], target_fpr: float = 0.05,
+                              n_variants: int = 20, method: str = 'synonym') -> float:
+          '''Smallest threshold that flags at most target_fpr of the natural texts (score > threshold).'''
+          if not natural_texts:
+              raise ValueError('calibration needs natural texts')
+          scores = sorted((text_consistency_score(model, t, n_variants, method=method)
+                           for t in natural_texts), reverse=True)
+          return scores[int(target_fpr * len(scores))]
 
 
       def text_consistency_detect(
           model,
           text: str,
-          threshold: float = 0.4,
-          n_variants: int = 5,
+          threshold: float = 0.5,
+          n_variants: int = 20,
+          method: str = 'synonym',
       ) -> Tuple[bool, float]:
           '''Returns (detected, disagreement_rate).'''
-          score = text_consistency_score(model, text, n_variants)
+          score = text_consistency_score(model, text, n_variants, method=method)
           return score > threshold, score
 
 
       def demo() -> None:
           try:
-              import torch
-              from token_substitution_attack import ToyTextClassifier
+              from character_level_attack import homoglyph_attack
+              from token_substitution_attack import (SYNONYM_GROUPS, make_review_dataset, predict,
+                                                     text_demo_setup, text_to_tensor, textfooler_attack)
+              from universal_trigger_search import search_universal_trigger, trigger_to_string
           except ImportError:
-              print('Run from directory containing token_substitution_attack.py')
+              print('Run from directory containing the Section 10.9 deliverables')
               return
 
-          torch.manual_seed(42)
-          model = ToyTextClassifier()
-          model.eval()
-
-          test_cases = [
-              ('this product is terrible bad and awful', 'natural text'),
-              ('this product is dreadful poor and horrible', 'natural near-adversarial synonym'),
-              ('this product is dreadful bаd and horrible', 'homoglyph variant'),
-          ]
+          negative = [w for _, polarity, words in SYNONYM_GROUPS if polarity == 0 for w in words]
+          calibration, _ = make_review_dataset(200, seed=78)
+          natural, _ = make_review_dataset(200, seed=77)
+          names = ('natural', 'TextFooler', 'homoglyph', 'universal trigger')
+          rates = {method: {name: [] for name in names} for method in PARAPHRASERS}
+          sample, sample_model = '', None
+          for seed in range(5):
+              model, texts, _ = text_demo_setup(n_eval=200, seed=seed)
+              search_set, texts = texts[:100], texts[100:]
+              torch.manual_seed(42)
+              trigger, _ = search_universal_trigger(model, [text_to_tensor(t) for t in search_set], y_target=1)
+              inputs = {
+                  'TextFooler': [textfooler_attack(model, t, 0)[0] for t in texts],
+                  'homoglyph': [homoglyph_attack(t, negative, 99) for t in texts],
+                  'universal trigger': [f'{trigger_to_string(trigger)} {t}' for t in texts],
+              }
+              inputs = {name: [t for t in ts if predict(model, t) == 1] for name, ts in inputs.items()}
+              inputs['natural'] = natural
+              if seed == 0:
+                  sample, sample_model = inputs['TextFooler'][0], model
+              for method in PARAPHRASERS:
+                  tau = calibrate_threshold(model, calibration, method=method)
+                  for name in names:
+                      flags = [text_consistency_detect(model, t, tau, method=method)[0] for t in inputs[name]]
+                      rates[method][name].append(sum(flags) / len(flags))
 
           print('Text Consistency Checker (Paraphrase Fragility)')
-          print(f'{"Text type":<40} {"score":<8} {"detected"}')
-          print('-' * 58)
-          for text, label in test_cases:
-              detected, score = text_consistency_detect(model, text, threshold=0.4, n_variants=8)
-              print(f'{label:<40} {score:<8.3f} {detected}')
+          print('Five classifiers trained on synthetic reviews; 100 flagged negative reviews attacked for each;')
+          print('rates are over the attacks that pass (lowest-highest of the five, mean in brackets).')
+          print('20 variants; threshold set to at most 5% false positives on 200 separate natural reviews')
+          print(f'{"Paraphraser":<16} ' + ' '.join(f'{name:<21}' for name in names).rstrip())
+          print('-' * 100)
+          for method, row in rates.items():
+              cells = [f'{min(v):.3f}-{max(v):.3f} ({sum(v) / len(v):.3f})' for v in row.values()]
+              print(f'{method:<16} ' + ' '.join(f'{c:<21}' for c in cells).rstrip())
           print()
-          print('Paraphrase variants of first text:')
-          for v in generate_text_variants(test_cases[0][0], n_variants=3):
-              print(f'  {v}')
+          print('The paraphraser and the attack draw on the same small dictionary, so these rates are an')
+          print('upper bound: a real paraphrase model does not know the attacker\'s synonym list.')
+          print()
+          print(f'Synonym variants of one TextFooler example ("{sample}"):')
+          for v in generate_text_variants(sample, n_variants=3):
+              print(f'  {"flagged" if predict(sample_model, v) == 0 else "passed":<8} {v}')
 
 
       if __name__ == '__main__':
@@ -1284,15 +1310,16 @@ common_mistakes:
           because the adversarial tokens are preserved -- the substitution is the adversarial
           signal, not the order. Back-translation may substitute different synonyms, restoring the
           original classification. Word-order shuffle does not change the token vocabulary and
-          misses this substitution fragility. Detection rates for TextFooler are 15-25% with
-          word-order shuffle but 55-70% with actual back-translation.
+          misses this substitution fragility. On the text demo task word-order variants flag 21.4%
+          of the TextFooler texts and synonym variants all of them; back-translation is not measured
+          here.
       - label: 'Correct Approach'
         value: >
           In production text adversarial detection: use an actual paraphrase model (T5, PEGASUS) or
           back-translation API (DeepL, Google Translate) for production-quality consistency
-          checking. The word-order shuffle in text_consistency_checker.py is documented explicitly
-          as a development approximation. Replace with a paraphrase model before deploying to
-          production text adversarial detection workloads.
+          checking. The word-order shuffle and the small synonym dictionary in
+          text_consistency_checker.py are development approximations. Replace with a paraphrase
+          model before deploying to production text adversarial detection workloads.
   - subject: >
       Setting ensemble weights equal for all three primitives regardless of their calibrated
       detection rates on the deployment-specific attack threat model
@@ -1328,17 +1355,17 @@ section_summary:
     classifier learns statistical features (Laplacian energy, local variance, kurtosis) that
     distinguish adversarial from natural inputs; it requires diverse attack families in training
     (FGSM + PGD + C&W) and quarterly retraining to cover new attack methods. Text consistency
-    checking uses paraphrase variants (word-order shuffle as proxy; back-translation in production).
-    On the chapter's demo task the calibrated three-primitive Track 7 ensemble (squeezer +
-    consistency + classifier) flags 91.4% of FGSM and 91.9% of PGD-20 examples with 3.5% of natural
-    images flagged; high-kappa C&W and adaptive adversaries are expected to lower these and are not
-    measured here.
+    checking uses paraphrase variants (synonym replacement as proxy; back-translation in
+    production). On the chapter's demo task the calibrated three-primitive Track 7 ensemble
+    (squeezer + consistency + classifier) flags 91.4% of FGSM and 91.9% of PGD-20 examples with 3.5%
+    of natural images flagged; high-kappa C&W and adaptive adversaries are expected to lower these
+    and are not measured here.
   key_takeaways:
     - 'Consistency check signal: fraction of N variants that disagree with original prediction; run all N as one batch for latency efficiency'
     - 'sigma < epsilon/4: too-large sigma produces high false positives; calibrate against hard natural examples near decision boundaries'
     - 'High-kappa C&W evades consistency checking (not near boundary); adversarial classifier and squeezer are the primary primitives against it'
     - 'Adversarial detector requires diverse training attacks (FGSM + PGD + C&W) and cross-attack generalisation testing before deployment'
-    - 'Text consistency: word-order shuffle is a development proxy; use actual back-translation for production coverage against TextFooler'
+    - 'Text consistency: replacing synonyms reveals TextFooler fragility, swapping word order does not; use actual back-translation in production'
     - 'Ensemble weights must be calibrated per deployment threat model -- default weights are a starting point, not an optimum'
 next:
   kind: section
