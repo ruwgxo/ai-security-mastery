@@ -6,7 +6,7 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![DOI](https://zenodo.org/badge/1125137519.svg)](https://doi.org/10.5281/zenodo.22131915)
 
-**Version 2.0.0** (2026-12-22) — all 18 chapters and 270 sections are complete. What is not in this version is listed under [Planned](#planned--not-yet-available).
+**Version 2.0.0** (2026-12-24) — all 18 chapters and 270 sections are complete. What is not in this version is listed under [Planned](#planned--not-yet-available).
 
 Read online: [ruwgxo.com/book](https://ruwgxo.com/book)
 
@@ -14,7 +14,7 @@ Read online: [ruwgxo.com/book](https://ruwgxo.com/book)
 
 ## What This Is
 
-A hands-on learning path for security professionals entering AI security. Security-first, implementation-focused, and built from production experience.
+A hands-on learning path for security professionals entering AI security. Security-first and implementation-focused.
 
 Not another ML course. This teaches the attack surface, the detection layer, and the production deployment — not just how transformers work.
 
@@ -132,10 +132,10 @@ Some standalone files use synthetic data or stand-in detectors, and a few use a 
 
 ## Learning Path
 
-### Part 1 — ML Foundations (Weeks 1–3)
+### Part 1 — Machine Learning Foundations (Weeks 1–3)
 - Chapter 1: Machine Learning Fundamentals
 - Chapter 2: Deep Learning Basics
-- Chapter 3: LLM Architecture
+- Chapter 3: Large Language Model Architecture
 - Chapter 4: Modern LLM Internals
 
 ### Part 2 — AI Security Landscape (Weeks 4–6)
@@ -143,20 +143,22 @@ Some standalone files use synthetic data or stand-in detectors, and a few use a 
 - Chapter 6: Prompt Injection Attacks
 - Chapter 7: Jailbreak Techniques
 - Chapter 8: Training Data Poisoning
-- Chapter 9: Model Extraction & Stealing
+- Chapter 9: Model Extraction and Stealing
 - Chapter 10: Adversarial Machine Learning
 
-### Part 3 — Detection Engineering (Weeks 7–9)
+### Part 3 — Detection Engineering for AI (Weeks 7–9)
 - Chapter 11: Detection Framework Design
 - Chapter 12: ML-Based Detection Systems
-- Chapter 13: Behavioral Analysis & Monitoring
+- Chapter 13: Behavioural Analysis and Monitoring
 - Chapter 14: Production Deployment
 
-### Part 4 — Implementation (Weeks 10–12)
+### Part 4 — Practical Implementation (Weeks 10–12)
 - Chapter 15: Building Production Detectors
 - Chapter 16: SIEM Integration
-- Chapter 17: Monitoring & Tuning
+- Chapter 17: Monitoring and Tuning
 - Chapter 18: Real-World Case Studies
+
+The five case studies in Chapter 18 are composites: scenarios built to be representative of real deployments, not reports of actual incidents. Each one says which evidence supports its conclusions.
 
 ---
 
